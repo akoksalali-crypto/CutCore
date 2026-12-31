@@ -651,6 +651,60 @@ pub fn apply_erase_color_ops_rgba(img: &mut RgbaImage, ops: &[EraseColorOp]) -> 
     total_erased
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditedImageResult {
+    pub saved_path: String,
+    pub preview_data_url: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MaskedImageResult {
+    pub saved_path: String,
+    pub preview_data_url: String,
+    pub width: u32,
+    pub height: u32,
+    pub x_mm: f64,
+    pub y_mm: f64,
+    pub width_mm: f64,
+    pub height_mm: f64,
+}
+
+fn encode_rgba_preview_data_url(rgba: &RgbaImage) -> Result<String, String> {
+    let w = rgba.width();
+    let h = rgba.height();
+    let preview_dyn = if w > MAX_PREVIEW_WIDTH_PX || h > MAX_PREVIEW_WIDTH_PX {
+        let scale = (MAX_PREVIEW_WIDTH_PX as f64 / w.max(h) as f64).min(1.0);
+        let pw = ((w as f64) * scale).round().max(1.0) as u32;
+        let ph = ((h as f64) * scale).round().max(1.0) as u32;
+        DynamicImage::ImageRgba8(image::imageops::resize(rgba, pw, ph, FilterType::Triangle))
+    } else {
+        DynamicImage::ImageRgba8(rgba.clone())
+    };
+    let mut png_bytes = Vec::new();
+    preview_dyn
+        .write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+        .map_err(|e| format!("Önizleme PNG kodlanamadı: {e}"))?;
+    Ok(format!("data:image/png;base64,{}", BASE64_STD.encode(&png_bytes)))
+}
+
+fn decode_data_url_rgba(data_url: &str) -> Result<RgbaImage, String> {
+    let trimmed = data_url.trim();
+    let b64 = match trimmed.split_once(";base64,") {
+        Some((_, rest)) => rest,
+        None => trimmed,
+    };
+    let bytes = BASE64_STD
+        .decode(b64.trim())
+        .map_err(|e| format!("Görsel base64 çözümlenemedi: {e}"))?;
+    let dyn_img = image::load_from_memory(&bytes)
+        .map_err(|e| format!("Görsel verisi okunamadı: {e}"))?;
+    Ok(dyn_img.to_rgba8())
+}
+
 /// Görsel dosyasından seçilen renkleri şeffaflaştırıp kayıpsız PNG olarak `out_path` konumuna kaydeder.
 pub fn erase_image_color_to_file(
     source_path: &str,
@@ -669,25 +723,219 @@ pub fn erase_image_color_to_file(
     rgba.save_with_format(out_path, ImageFormat::Png)
         .map_err(|e| format!("Şeffaf PNG kaydedilemedi: {e}"))?;
 
-    let preview_dyn = if w > MAX_PREVIEW_WIDTH_PX || h > MAX_PREVIEW_WIDTH_PX {
-        let scale = (MAX_PREVIEW_WIDTH_PX as f64 / w.max(h) as f64).min(1.0);
-        let pw = ((w as f64) * scale).round().max(1.0) as u32;
-        let ph = ((h as f64) * scale).round().max(1.0) as u32;
-        DynamicImage::ImageRgba8(image::imageops::resize(&rgba, pw, ph, FilterType::Triangle))
-    } else {
-        DynamicImage::ImageRgba8(rgba)
-    };
-    let mut png_bytes = Vec::new();
-    preview_dyn
-        .write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
-        .map_err(|e| format!("Önizleme PNG kodlanamadı: {e}"))?;
-
+    let preview_data_url = encode_rgba_preview_data_url(&rgba)?;
     Ok(EraseColorResult {
         saved_path: out_path.to_string_lossy().to_string(),
-        preview_data_url: format!("data:image/png;base64,{}", BASE64_STD.encode(&png_bytes)),
+        preview_data_url,
         width: w,
         height: h,
         erased_pixels,
+    })
+}
+
+/// Düzenlenmiş (AI / Silgi / Geri Getir / Sihirli Değnek) RGBA PNG verisini kayıpsız dosyaya kaydeder.
+pub fn save_edited_image_png_to_file(
+    png_data_url: &str,
+    out_path: &Path,
+) -> Result<EditedImageResult, String> {
+    let rgba = decode_data_url_rgba(png_data_url)?;
+    let w = rgba.width();
+    let h = rgba.height();
+    if w == 0 || h == 0 {
+        return Err("Geçersiz görsel boyutu.".to_string());
+    }
+    if (w as u64) * (h as u64) > MAX_PIXELS {
+        return Err("Görsel çözünürlüğü izin verilen sınırı aşıyor.".to_string());
+    }
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Önbellek dizini oluşturulamadı: {e}"))?;
+    }
+    rgba.save_with_format(out_path, ImageFormat::Png)
+        .map_err(|e| format!("Düzenlenmiş PNG kaydedilemedi: {e}"))?;
+
+    let preview_data_url = encode_rgba_preview_data_url(&rgba)?;
+    Ok(EditedImageResult {
+        saved_path: out_path.to_string_lossy().to_string(),
+        preview_data_url,
+        width: w,
+        height: h,
+    })
+}
+
+/// Tam renkli RGBA görseli kapalı vektör yollarıyla anti-aliased `EvenOdd` olarak maskeler.
+#[allow(clippy::too_many_arguments)]
+pub fn mask_image_rgba_to_file(
+    source_path: Option<&str>,
+    fallback_data_url: Option<&str>,
+    out_path: &Path,
+    img_x: f64,
+    img_y: f64,
+    img_w: f64,
+    img_h: f64,
+    img_rotation: f64,
+    crop: Option<ImageCropRect>,
+    mask_paths: &[VectorSubpath],
+    trim_to_mask: bool,
+) -> Result<MaskedImageResult, String> {
+    let raw = match source_path.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => sticker::load_rgba_image(p).or_else(|e| {
+            if let Some(fb) = fallback_data_url.map(str::trim).filter(|s| !s.is_empty()) {
+                decode_data_url_rgba(fb)
+            } else {
+                Err(e)
+            }
+        })?,
+        None => {
+            let fb = fallback_data_url
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Maskelenecek görsel verisi bulunamadı.".to_string())?;
+            decode_data_url_rgba(fb)?
+        }
+    };
+
+    let mut rgba = apply_crop_rgba(&raw, crop);
+    let w = rgba.width();
+    let h = rgba.height();
+    if w == 0 || h == 0 {
+        return Err("Geçersiz görsel boyutu.".to_string());
+    }
+    let mut pixmap =
+        Pixmap::new(w, h).ok_or_else(|| "Maske tamponu oluşturulamadı.".to_string())?;
+
+    let cx = img_x + img_w * 0.5;
+    let cy = img_y + img_h * 0.5;
+    let rad = (-img_rotation).to_radians();
+    let cos = rad.cos();
+    let sin = rad.sin();
+    let sx = w as f64 / img_w.max(1e-3);
+    let sy = h as f64 / img_h.max(1e-3);
+
+    let mut pb = PathBuilder::new();
+    for sub in mask_paths {
+        if sub.points.len() < 3 {
+            continue;
+        }
+        let to_px = |pt: [f64; 2]| -> (f32, f32) {
+            let dx = pt[0] - cx;
+            let dy = pt[1] - cy;
+            let lx = cx + dx * cos - dy * sin - img_x;
+            let ly = cy + dx * sin + dy * cos - img_y;
+            ((lx * sx) as f32, ((img_h - ly) * sy) as f32)
+        };
+        let (x0, y0) = to_px(sub.points[0]);
+        pb.move_to(x0, y0);
+        for &pt in &sub.points[1..] {
+            let (px, py) = to_px(pt);
+            pb.line_to(px, py);
+        }
+        pb.close();
+    }
+
+    let path = pb
+        .finish()
+        .ok_or_else(|| "Maske için geçerli kapalı vektör yolu bulunamadı.".to_string())?;
+    let mut paint = Paint {
+        anti_alias: true,
+        ..Default::default()
+    };
+    paint.set_color(Color::from_rgba8(0, 0, 0, 255));
+    pixmap.fill_path(&path, &paint, FillRule::EvenOdd, Transform::identity(), None);
+
+    let mask_raw = pixmap.data();
+    let buf = rgba.as_mut();
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut has_opaque = false;
+
+    for y in 0..h {
+        let row_base = (y as usize) * (w as usize);
+        for x in 0..w {
+            let idx = row_base + x as usize;
+            let p_base = idx * 4;
+            let mask_a = mask_raw[p_base + 3];
+            let src_a = buf[p_base + 3];
+            let next_a = ((src_a as u32 * mask_a as u32 + 127) / 255) as u8;
+            buf[p_base + 3] = next_a;
+            if next_a == 0 {
+                buf[p_base] = 0;
+                buf[p_base + 1] = 0;
+                buf[p_base + 2] = 0;
+            } else {
+                has_opaque = true;
+                if x < min_x {
+                    min_x = x;
+                }
+                if x > max_x {
+                    max_x = x;
+                }
+                if y < min_y {
+                    min_y = y;
+                }
+                if y > max_y {
+                    max_y = y;
+                }
+            }
+        }
+    }
+
+    if !has_opaque {
+        return Err("Vektör maske görsel ile kesişmiyor.".to_string());
+    }
+
+    let (final_rgba, out_x, out_y, out_w, out_h) = if trim_to_mask {
+        let pad_min_x = min_x.saturating_sub(1);
+        let pad_min_y = min_y.saturating_sub(1);
+        let pad_max_x = (max_x + 1).min(w - 1);
+        let pad_max_y = (max_y + 1).min(h - 1);
+        let tw = (pad_max_x - pad_min_x + 1).max(1);
+        let th = (pad_max_y - pad_min_y + 1).max(1);
+        let cropped = image::imageops::crop_imm(&rgba, pad_min_x, pad_min_y, tw, th).to_image();
+
+        let norm_x = pad_min_x as f64 / w as f64;
+        let norm_y_top = pad_min_y as f64 / h as f64;
+        let norm_w = tw as f64 / w as f64;
+        let norm_h = th as f64 / h as f64;
+
+        let new_w = (img_w * norm_w).max(0.5);
+        let new_h = (img_h * norm_h).max(0.5);
+        let local_dx = (norm_x + norm_w * 0.5 - 0.5) * img_w;
+        let local_dy = (0.5 - (norm_y_top + norm_h * 0.5)) * img_h;
+        let fwd_rad = img_rotation.to_radians();
+        let rcos = fwd_rad.cos();
+        let rsin = fwd_rad.sin();
+        let rot_dx = local_dx * rcos - local_dy * rsin;
+        let rot_dy = local_dx * rsin + local_dy * rcos;
+        let new_x = cx + rot_dx - new_w * 0.5;
+        let new_y = cy + rot_dy - new_h * 0.5;
+        (cropped, new_x, new_y, new_w, new_h)
+    } else {
+        (rgba, img_x, img_y, img_w, img_h)
+    };
+
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Önbellek dizini oluşturulamadı: {e}"))?;
+    }
+    final_rgba
+        .save_with_format(out_path, ImageFormat::Png)
+        .map_err(|e| format!("Maskelenmiş PNG kaydedilemedi: {e}"))?;
+
+    let fw = final_rgba.width();
+    let fh = final_rgba.height();
+    let preview_data_url = encode_rgba_preview_data_url(&final_rgba)?;
+    Ok(MaskedImageResult {
+        saved_path: out_path.to_string_lossy().to_string(),
+        preview_data_url,
+        width: fw,
+        height: fh,
+        x_mm: out_x,
+        y_mm: out_y,
+        width_mm: out_w,
+        height_mm: out_h,
     })
 }
 
@@ -1070,5 +1318,81 @@ mod tests {
         // Global modda halka içindeki beyaz da silinmeli, siyah halka korunmalı
         assert_eq!(global_img.get_pixel(5, 5)[3], 0);
         assert_eq!(global_img.get_pixel(3, 3)[3], 255);
+    }
+
+    #[test]
+    fn saves_edited_rgba_png_and_masks_with_trim() {
+        let mut src = RgbaImage::from_pixel(40, 40, Rgba([220, 40, 60, 255]));
+        // Şeffaf köşe pikseli koruma kontrolü
+        src.put_pixel(20, 20, Rgba([0, 0, 0, 0]));
+        let mut raw_png = Vec::new();
+        DynamicImage::ImageRgba8(src)
+            .write_to(&mut Cursor::new(&mut raw_png), ImageFormat::Png)
+            .expect("encode");
+        let data_url = format!("data:image/png;base64,{}", BASE64_STD.encode(&raw_png));
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("cutcore_img_test_{ts}"));
+        let edited_path = tmp_dir.join("edited.png");
+        let edited = save_edited_image_png_to_file(&data_url, &edited_path).expect("save edited");
+        assert_eq!(edited.width, 40);
+        assert_eq!(edited.height, 40);
+        assert!(edited_path.exists());
+
+        let masked_path = tmp_dir.join("masked.png");
+        let mask = vec![VectorSubpath {
+            points: vec![[10.0, 10.0], [30.0, 10.0], [30.0, 30.0], [10.0, 30.0]],
+            closed: true,
+            ..Default::default()
+        }];
+        let masked = mask_image_rgba_to_file(
+            Some(&edited.saved_path),
+            None,
+            &masked_path,
+            0.0,
+            0.0,
+            40.0,
+            40.0,
+            0.0,
+            None,
+            &mask,
+            true,
+        )
+        .expect("mask rgba");
+        assert!(masked.width <= 24 && masked.width >= 20);
+        assert!(masked.height <= 24 && masked.height >= 20);
+        assert!((masked.x_mm - 9.0).abs() <= 1.5);
+        assert!((masked.y_mm - 9.0).abs() <= 1.5);
+        let masked_img = image::open(&masked_path).expect("open masked").to_rgba8();
+        assert_eq!(masked_img.get_pixel(0, 0)[3], 0);
+        assert_eq!(masked_img.get_pixel(masked.width / 2, masked.height / 2)[3], 0);
+        assert_eq!(masked_img.get_pixel(3, 3)[3], 255);
+        assert_eq!(masked_img.get_pixel(3, 3)[0], 220);
+
+        // Kesişmeyen maske hata döndürmeli
+        let outside = vec![VectorSubpath {
+            points: vec![[100.0, 100.0], [120.0, 100.0], [120.0, 120.0], [100.0, 120.0]],
+            closed: true,
+            ..Default::default()
+        }];
+        let err = mask_image_rgba_to_file(
+            Some(&edited.saved_path),
+            None,
+            &tmp_dir.join("empty.png"),
+            0.0,
+            0.0,
+            40.0,
+            40.0,
+            0.0,
+            None,
+            &outside,
+            true,
+        );
+        assert!(err.is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

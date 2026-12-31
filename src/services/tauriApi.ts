@@ -10,6 +10,7 @@ import type {
   DisconnectEvent,
   DrawbotArtRequest,
   DrawbotArtResult,
+  EditedImageResult,
   EraseColorOp,
   EraseColorResult,
   Esp32BinInspectInfo,
@@ -33,6 +34,7 @@ import type {
   LayerConfig,
   LoadedLcoreProject,
   MachineConfig,
+  MaskedImageResult,
   MaterialTestRequest,
   NestPartInput,
   NestResult,
@@ -331,6 +333,9 @@ export const tauriApi = {
   saveTextFile: (path: string, content: string) =>
     invoke<void>("save_text_file", { path, content }),
 
+  saveBase64PngFile: (path: string, pngDataUrl: string) =>
+    invoke<void>("save_base64_png_file", { path, pngDataUrl }),
+
   readTextFile: (path: string) => invoke<string>("read_text_file", { path }),
 
   saveLcoreProject: (
@@ -365,6 +370,26 @@ export const tauriApi = {
       shapeId,
       ops,
     }),
+
+  saveEditedImagePng: (shapeId: string, pngDataUrl: string) =>
+    invoke<EditedImageResult>("save_edited_image_png", {
+      shapeId,
+      pngDataUrl,
+    }),
+
+  maskImageRgba: (params: {
+    id: string;
+    sourcePath?: string;
+    fallbackDataUrl?: string;
+    imgX: number;
+    imgY: number;
+    imgW: number;
+    imgH: number;
+    imgRotation: number;
+    crop?: ImageCropRect;
+    maskPaths: VectorSubpath[];
+    trimToMask?: boolean;
+  }) => invoke<MaskedImageResult>("mask_image_rgba", params),
 
   calibrateCameraHomography: (
     workPtsMm: [number, number][],

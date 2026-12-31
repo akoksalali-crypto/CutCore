@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { applyEraseColorOpsToBuffer } from "./eraseColor";
+import { applyBrushStrokeToAlpha, applyEraseColorOpsToBuffer } from "./eraseColor";
 
 function makeRingImage() {
   const w = 11;
@@ -57,5 +57,38 @@ describe("applyEraseColorOpsToBuffer", () => {
     expect(data[3]).toBe(0);
     expect(data[(5 * w + 5) * 4 + 3]).toBe(0);
     expect(data[(3 * w + 3) * 4 + 3]).toBe(255);
+  });
+});
+
+describe("applyBrushStrokeToAlpha", () => {
+  it("erases with hard and soft strokes and restores without exceeding original alpha", () => {
+    const w = 21;
+    const h = 21;
+    const orig = new Uint8ClampedArray(w * h).fill(255);
+    // Originally transparent pixel at (10,10) must never be restored above 0
+    orig[10 * w + 10] = 0;
+    const alpha = orig.slice();
+
+    // Hard erase across center
+    const resErase = applyBrushStrokeToAlpha(alpha, orig, w, h, 8, 10, 12, 10, 3, 1.0, "erase");
+    expect(resErase).not.toBeNull();
+    expect(resErase!.changed).toBeGreaterThan(0);
+    expect(alpha[10 * w + 8]).toBe(0);
+    expect(alpha[10 * w + 12]).toBe(0);
+    expect(alpha[0]).toBe(255);
+
+    // Restore center line
+    const resRestore = applyBrushStrokeToAlpha(alpha, orig, w, h, 8, 10, 12, 10, 3, 1.0, "restore");
+    expect(resRestore).not.toBeNull();
+    expect(alpha[10 * w + 8]).toBe(255);
+    expect(alpha[10 * w + 12]).toBe(255);
+    // Originally transparent pixel stays 0
+    expect(alpha[10 * w + 10]).toBe(0);
+
+    // Soft feathered erase leaves semi-transparent edge
+    const softRes = applyBrushStrokeToAlpha(alpha, orig, w, h, 10, 10, 10, 10, 6, 0.2, "erase");
+    expect(softRes).not.toBeNull();
+    expect(alpha[10 * w + 14]).toBeGreaterThan(0);
+    expect(alpha[10 * w + 14]).toBeLessThan(255);
   });
 });

@@ -58,6 +58,12 @@ import {
   loadMaterialLibrary,
   saveMaterialLibrary,
 } from "../utils/materialLibrary";
+import {
+  loadWorkspaceMaterial,
+  sanitizeWorkspaceMaterial,
+  saveWorkspaceMaterial,
+  type WorkspaceMaterial,
+} from "../utils/workspaceMaterial";
 import type {
   AlignKind,
   AppSettings,
@@ -492,6 +498,9 @@ interface AppState {
   cutSettingsLayerId: string | null;
   materialLibraryModalOpen: boolean;
   materials: MaterialPreset[];
+  workspaceMaterial: WorkspaceMaterial;
+  materialPreviewMode: boolean;
+  materialPreviewFlipH: boolean;
   shapes: CanvasShape[];
   selectedShapeId: string | null;
   selectedShapeIds: string[];
@@ -648,6 +657,9 @@ interface AppState {
   setCutSelectedOnly: (v: boolean) => void;
   openCutSettings: (layerId: string | null) => void;
   setMaterialLibraryModalOpen: (open: boolean) => void;
+  setWorkspaceMaterial: (patch: Partial<WorkspaceMaterial>) => void;
+  setMaterialPreviewMode: (on: boolean) => void;
+  setMaterialPreviewFlipH: (flip: boolean) => void;
   applyMaterialToLayer: (materialId: string, layerId: string) => void;
   addMaterialPreset: (preset: Omit<MaterialPreset, "id">) => void;
   deleteMaterialPreset: (id: string) => void;
@@ -709,6 +721,7 @@ interface AppState {
     layers: LayerConfig[],
     workWidthMm: number,
     workHeightMm: number,
+    workspaceMaterial?: WorkspaceMaterial,
   ) => void;
 
   addConsoleLog: (direction: ConsoleEntry["direction"], message: string) => void;
@@ -831,6 +844,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   cutSettingsLayerId: null,
   materialLibraryModalOpen: false,
   materials: initialMaterials,
+  workspaceMaterial: loadWorkspaceMaterial(),
+  materialPreviewMode: false,
+  materialPreviewFlipH: false,
   shapes: [],
   selectedShapeId: null,
   selectedShapeIds: [],
@@ -2805,7 +2821,16 @@ export const useAppStore = create<AppState>((set, get) => ({
       };
     }),
 
-  loadProjectState: (shapes, layers, workWidthMm, workHeightMm) =>
+  setWorkspaceMaterial: (patch) =>
+    set((s) => {
+      const next = sanitizeWorkspaceMaterial({ ...s.workspaceMaterial, ...patch });
+      saveWorkspaceMaterial(next);
+      return { workspaceMaterial: next };
+    }),
+  setMaterialPreviewMode: (materialPreviewMode) => set({ materialPreviewMode }),
+  setMaterialPreviewFlipH: (materialPreviewFlipH) => set({ materialPreviewFlipH }),
+
+  loadProjectState: (shapes, layers, workWidthMm, workHeightMm, workspaceMaterial) =>
     set((s) => {
       const nextMs: MachineSettings = {
         ...s.machineSettings,
@@ -2813,6 +2838,12 @@ export const useAppStore = create<AppState>((set, get) => ({
         workHeightMm,
       };
       saveMachineSettings(nextMs);
+      const nextMat = workspaceMaterial
+        ? sanitizeWorkspaceMaterial(workspaceMaterial)
+        : s.workspaceMaterial;
+      if (workspaceMaterial) {
+        saveWorkspaceMaterial(nextMat);
+      }
       return {
         ...pushHistory(s),
         shapes,
@@ -2820,6 +2851,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         workWidthMm,
         workHeightMm,
         machineSettings: nextMs,
+        workspaceMaterial: nextMat,
         activeLayerId: layers[0]?.id ?? "layer-cut",
         selectedShapeId: null,
         selectedShapeIds: [],

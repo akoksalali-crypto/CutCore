@@ -323,17 +323,32 @@ export function CadActionBar({
     const maskPaths: VectorSubpath[] = [];
     for (const v of vecs) maskPaths.push(...shapeToWorldPolylines(v));
     try {
-      const res = await tauriApi.applyMaskToImage({
+      const res = await tauriApi.maskImageRgba({
         id: img.id,
+        sourcePath: img.filePath || undefined,
+        fallbackDataUrl: img.originalPreviewDataUrl || img.previewDataUrl,
         imgX: img.x,
         imgY: img.y,
         imgW: img.width,
         imgH: img.height,
         imgRotation: img.rotation,
+        crop: img.crop,
         maskPaths,
+        trimToMask: true,
       });
-      updateShape(img.id, { previewDataUrl: res.previewDataUrl });
-      pushToast("success", "Vektör maske görsele uygulandı (Raster güncellendi).");
+      updateShape(img.id, {
+        filePath: res.savedPath,
+        originalPreviewDataUrl: res.previewDataUrl,
+        previewDataUrl: res.previewDataUrl,
+        naturalWidth: res.width,
+        naturalHeight: res.height,
+        x: res.xMm,
+        y: res.yMm,
+        width: res.widthMm,
+        height: res.heightMm,
+        crop: undefined,
+      });
+      pushToast("success", "Görsel vektör şekle kırpıldı (Kesim çizgisi korundu).");
     } catch (err) {
       pushToast("error", `Maskeleme hatası: ${errorToText(err)}`);
     }

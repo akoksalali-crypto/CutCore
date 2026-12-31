@@ -12,7 +12,17 @@ import {
   Transformer,
 } from "react-konva";
 import type Konva from "konva";
-import { Crosshair, Maximize2, Minus, OctagonX, Plus } from "lucide-react";
+import { save } from "@tauri-apps/plugin-dialog";
+import { Crosshair, Download, Eye, FlipHorizontal2, Maximize2, Minus, OctagonX, Plus } from "lucide-react";
+import {
+  checkShapesOutsideMaterial,
+  getMaterialTextureCanvas,
+  intersectBoundsMm,
+  isDarkHexColor,
+  resolveMaterialBoundsMm,
+  resolveProofCutPaths,
+  type MaterialBoundsMm,
+} from "../utils/workspaceMaterial";
 import {
   MACHINE_ORIGIN_LABELS,
   START_FROM_LABELS,
@@ -188,7 +198,13 @@ interface RasterNodeProps {
   registerRef: (id: string, node: Konva.Node | null) => void;
   onSelect: (shapeId: string, e: Konva.KonvaEventObject<MouseEvent>) => void;
   onContextMenu: (shapeId: string, e: Konva.KonvaEventObject<PointerEvent>) => void;
+  onMouseEnter: (shapeId: string) => void;
+  onMouseLeave: (shapeId: string) => void;
+  onDragStart: (shape: ImageShape) => void;
+  onDragMove: (shape: ImageShape, isSelected: boolean, e: Konva.KonvaEventObject<DragEvent>) => void;
   onDragEnd: (shape: ImageShape, isSelected: boolean, e: Konva.KonvaEventObject<DragEvent>) => void;
+  onTransformStart: (shape: ImageShape) => void;
+  onTransform: (shape: ImageShape, e: Konva.KonvaEventObject<Event>) => void;
   onTransformEnd: (shape: ImageShape, e: Konva.KonvaEventObject<Event>) => void;
 }
 
@@ -290,7 +306,13 @@ const RasterImageNode = memo(function RasterImageNode({
   registerRef,
   onSelect,
   onContextMenu,
+  onMouseEnter,
+  onMouseLeave,
+  onDragStart,
+  onDragMove,
   onDragEnd,
+  onTransformStart,
+  onTransform,
   onTransformEnd,
 }: RasterNodeProps) {
   const [htmlImg, setHtmlImg] = useState<HTMLImageElement | null>(() => {
@@ -370,9 +392,24 @@ const RasterImageNode = memo(function RasterImageNode({
     (e: Konva.KonvaEventObject<PointerEvent>) => onContextMenu(shape.id, e),
     [onContextMenu, shape.id],
   );
+  const handleMouseEnter = useCallback(() => onMouseEnter(shape.id), [onMouseEnter, shape.id]);
+  const handleMouseLeave = useCallback(() => onMouseLeave(shape.id), [onMouseLeave, shape.id]);
+  const handleDragStart = useCallback(() => onDragStart(shape), [onDragStart, shape]);
+  const handleDragMove = useCallback(
+    (e: Konva.KonvaEventObject<DragEvent>) => onDragMove(shape, isSelected, e),
+    [onDragMove, shape, isSelected],
+  );
   const handleDragEnd = useCallback(
     (e: Konva.KonvaEventObject<DragEvent>) => onDragEnd(shape, isSelected, e),
     [onDragEnd, shape, isSelected],
+  );
+  const handleTransformStart = useCallback(
+    () => onTransformStart(shape),
+    [onTransformStart, shape],
+  );
+  const handleTransform = useCallback(
+    (e: Konva.KonvaEventObject<Event>) => onTransform(shape, e),
+    [onTransform, shape],
   );
   const handleTransformEnd = useCallback(
     (e: Konva.KonvaEventObject<Event>) => onTransformEnd(shape, e),
@@ -419,7 +456,13 @@ const RasterImageNode = memo(function RasterImageNode({
       draggable={draggable}
       onClick={handleSelect}
       onContextMenu={handleContextMenu}
+      onMouseEnter={handleMouseEnter}
+      onMouseLeave={handleMouseLeave}
+      onDragStart={handleDragStart}
+      onDragMove={handleDragMove}
       onDragEnd={handleDragEnd}
+      onTransformStart={handleTransformStart}
+      onTransform={handleTransform}
       onTransformEnd={handleTransformEnd}
     >
       <Rect
@@ -508,12 +551,20 @@ export function CanvasWorkspace() {
     }>;
   } | null>(null);
   const [draft, setDraft] = useState<DraftShape>(null);
-  const [multiTransformHud, setMultiTransformHud] = useState<string | null>(null);
   const cursorMmRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const cursorXTextRef = useRef<HTMLSpanElement | null>(null);
   const cursorYTextRef = useRef<HTMLSpanElement | null>(null);
   const cursorMarkerHRef = useRef<HTMLDivElement | null>(null);
   const cursorMarkerVRef = useRef<HTMLDivElement | null>(null);
+  const dimLinesOverlayRef = useRef<HTMLDivElement | null>(null);
+  const hudCardRef = useRef<HTMLDivElement | null>(null);
+  const hudXRef = useRef<HTMLSpanElement | null>(null);
+  const hudYRef = useRef<HTMLSpanElement | null>(null);
+  const hudWRef = useRef<HTMLSpanElement | null>(null);
+  const hudHRef = useRef<HTMLSpanElement | null>(null);
+  const hudExtraRef = useRef<HTMLDivElement | null>(null);
+  const hudInteractionActiveRef = useRef(false);
+  const hoveredShapeIdRef = useRef<string | null>(null);
   const [draggingNewGuide, setDraggingNewGuide] = useState<{
     axis: "x" | "y";
     worldMm: number;
@@ -716,6 +767,11 @@ export function CanvasWorkspace() {
     openTextEditorForShape,
     openCutSettings,
     previewOverlayPaths,
+    workspaceMaterial,
+    materialPreviewMode,
+    setMaterialPreviewMode,
+    materialPreviewFlipH,
+    setMaterialPreviewFlipH,
     pushToast,
   } = useAppStore();
 
@@ -749,6 +805,91 @@ export function CanvasWorkspace() {
     updateCursorReadout(cursorMmRef.current);
   }, [updateCursorReadout]);
 
+  const setDimLinesVisible = useCallback((visible: boolean) => {
+    if (dimLinesOverlayRef.current) {
+      dimLinesOverlayRef.current.style.opacity = visible ? "1" : "0";
+    }
+  }, []);
+
+  const hideCursorHud = useCallback(() => {
+    if (hudCardRef.current) {
+      hudCardRef.current.style.opacity = "0";
+    }
+  }, []);
+
+  const updateCursorHud = useCallback(
+    (
+      pointerX: number,
+      pointerY: number,
+      minX: number,
+      minY: number,
+      maxX: number,
+      maxY: number,
+      extra?: string,
+    ) => {
+      const card = hudCardRef.current;
+      if (!card) return;
+      const { flipX, flipY } = originFlips(machineSettings.machineOrigin);
+      const refX = flipX ? maxX : minX;
+      const refY = flipY ? maxY : minY;
+      const [mx, my] = canvasToMachineMm(
+        refX,
+        refY,
+        workWidthMm,
+        workHeightMm,
+        machineSettings.machineOrigin,
+      );
+      const wMm = Math.max(0, maxX - minX);
+      const hMm = Math.max(0, maxY - minY);
+      if (hudXRef.current) hudXRef.current.textContent = `${mx.toFixed(1)} mm`;
+      if (hudYRef.current) hudYRef.current.textContent = `${my.toFixed(1)} mm`;
+      if (hudWRef.current) hudWRef.current.textContent = `${wMm.toFixed(1)} mm`;
+      if (hudHRef.current) hudHRef.current.textContent = `${hMm.toFixed(1)} mm`;
+      if (hudExtraRef.current) {
+        if (extra) {
+          hudExtraRef.current.textContent = extra;
+          hudExtraRef.current.style.display = "block";
+        } else {
+          hudExtraRef.current.textContent = "";
+          hudExtraRef.current.style.display = "none";
+        }
+      }
+      const cardW = card.offsetWidth || 168;
+      const cardH = card.offsetHeight || 52;
+      const offset = 16;
+      const margin = 8;
+      let tx = pointerX + offset;
+      if (tx + cardW + margin > size.width) tx = pointerX - cardW - offset;
+      tx = Math.max(margin, Math.min(tx, Math.max(margin, size.width - cardW - margin)));
+      let ty = pointerY + offset;
+      if (ty + cardH + margin > size.height) ty = pointerY - cardH - offset;
+      ty = Math.max(margin, Math.min(ty, Math.max(margin, size.height - cardH - margin)));
+      card.style.transform = `translate3d(${Math.round(tx)}px, ${Math.round(ty)}px, 0)`;
+      card.style.opacity = "1";
+    },
+    [machineSettings.machineOrigin, workWidthMm, workHeightMm, size.width, size.height],
+  );
+
+  const updateCursorHudFromStage = useCallback(
+    (minX: number, minY: number, maxX: number, maxY: number, extra?: string) => {
+      const p = stageRef.current?.getPointerPosition();
+      if (p) updateCursorHud(p.x, p.y, minX, minY, maxX, maxY, extra);
+    },
+    [updateCursorHud],
+  );
+
+  useEffect(() => {
+    if (activeTool !== "select") {
+      hoveredShapeIdRef.current = null;
+      hudInteractionActiveRef.current = false;
+      hideCursorHud();
+      setDimLinesVisible(true);
+    } else if (selectedShapeIds.length === 0 && !selectedShapeId && !hoveredShapeIdRef.current) {
+      hideCursorHud();
+      setDimLinesVisible(true);
+    }
+  }, [activeTool, selectedShapeIds.length, selectedShapeId, hideCursorHud, setDimLinesVisible]);
+
   const [camOverlayImg, setCamOverlayImg] = useState<HTMLImageElement | null>(null);
   useEffect(() => {
     if (!cameraOverlayDataUrl) {
@@ -763,6 +904,129 @@ export function CanvasWorkspace() {
   const preset = getThemePreset(theme.presetId);
   const effectiveAccent = resolveEffectiveAccent(theme);
   const renderMode = appSettings.canvasRenderMode;
+  const effectiveRenderMode = materialPreviewMode ? "filled_solid" : renderMode;
+  const [proofTrimWaste, setProofTrimWaste] = useState(true);
+
+  const matBounds = useMemo(
+    () => resolveMaterialBoundsMm(workspaceMaterial, workWidthMm, workHeightMm),
+    [workspaceMaterial, workWidthMm, workHeightMm],
+  );
+  const matX = mmToCanvasX(matBounds.minX);
+  const matY = mmToCanvasY(matBounds.maxY, workHeightMm);
+  const matW = matBounds.width * PX_PER_MM;
+  const matH = matBounds.height * PX_PER_MM;
+
+  const clampedMatBounds = useMemo(() => {
+    const workbed: MaterialBoundsMm = {
+      minX: 0,
+      minY: 0,
+      maxX: workWidthMm,
+      maxY: workHeightMm,
+      width: workWidthMm,
+      height: workHeightMm,
+    };
+    return workspaceMaterial.enabled ? intersectBoundsMm(matBounds, workbed) : workbed;
+  }, [workspaceMaterial.enabled, matBounds, workWidthMm, workHeightMm]);
+
+  const cMatX = clampedMatBounds ? mmToCanvasX(clampedMatBounds.minX) : 0;
+  const cMatY = clampedMatBounds ? mmToCanvasY(clampedMatBounds.maxY, workHeightMm) : 0;
+  const cMatW = clampedMatBounds ? clampedMatBounds.width * PX_PER_MM : 0;
+  const cMatH = clampedMatBounds ? clampedMatBounds.height * PX_PER_MM : 0;
+
+  const proofCutInfo = useMemo(
+    () =>
+      materialPreviewMode
+        ? resolveProofCutPaths(shapes, layers)
+        : { outerShapes: [] as CanvasShape[], kissScoreShapes: [] as CanvasShape[], hasCutBoundary: false },
+    [materialPreviewMode, shapes, layers],
+  );
+
+  const proofOuterShapePaths = useMemo(() => {
+    if (!materialPreviewMode || !proofCutInfo.hasCutBoundary) return [] as Path2D[];
+    const list: Path2D[] = [];
+    for (const sh of proofCutInfo.outerShapes) {
+      const polys = shapeToWorldPolylines(sh).filter((p) => p.closed && p.points.length >= 3);
+      if (polys.length === 0) continue;
+      const p2d = new Path2D();
+      for (const poly of polys) {
+        const pts = poly.points;
+        p2d.moveTo(mmToCanvasX(pts[0][0]), mmToCanvasY(pts[0][1], workHeightMm));
+        for (let i = 1; i < pts.length; i++) {
+          p2d.lineTo(mmToCanvasX(pts[i][0]), mmToCanvasY(pts[i][1], workHeightMm));
+        }
+        p2d.closePath();
+      }
+      list.push(p2d);
+    }
+    return list;
+  }, [materialPreviewMode, proofCutInfo, workHeightMm]);
+
+  const proofKissPolys = useMemo(() => {
+    if (!materialPreviewMode || proofCutInfo.kissScoreShapes.length === 0) {
+      return [] as VectorSubpath[];
+    }
+    const polys: VectorSubpath[] = [];
+    for (const sh of proofCutInfo.kissScoreShapes) {
+      for (const p of shapeToWorldPolylines(sh)) {
+        if (p.points.length >= 2) polys.push(p);
+      }
+    }
+    return polys;
+  }, [materialPreviewMode, proofCutInfo.kissScoreShapes]);
+
+  const useCutoutMask =
+    materialPreviewMode && proofTrimWaste && proofCutInfo.hasCutBoundary && proofOuterShapePaths.length > 0;
+
+  const proofClipFunc = useCallback(
+    (ctx: Konva.Context) => {
+      if (!clampedMatBounds) {
+        ctx.beginPath();
+        ctx.rect(0, 0, 0, 0);
+        return;
+      }
+      ctx.beginPath();
+      ctx.rect(cMatX, cMatY, cMatW, cMatH);
+      if (!useCutoutMask) return;
+      ctx.clip();
+      ctx.beginPath();
+      for (const sh of proofCutInfo.outerShapes) {
+        const polys = shapeToWorldPolylines(sh).filter((p) => p.closed && p.points.length >= 3);
+        for (const poly of polys) {
+          const pts = poly.points;
+          ctx.moveTo(mmToCanvasX(pts[0][0]), mmToCanvasY(pts[0][1], workHeightMm));
+          for (let i = 1; i < pts.length; i++) {
+            ctx.lineTo(mmToCanvasX(pts[i][0]), mmToCanvasY(pts[i][1], workHeightMm));
+          }
+          ctx.closePath();
+        }
+      }
+    },
+    [clampedMatBounds, cMatX, cMatY, cMatW, cMatH, useCutoutMask, proofCutInfo.outerShapes, workHeightMm],
+  );
+
+  const matIsDark =
+    workspaceMaterial.enabled &&
+    workspaceMaterial.finish !== "transparent" &&
+    isDarkHexColor(workspaceMaterial.colorHex);
+  const matTextureCanvas = useMemo(
+    () =>
+      workspaceMaterial.enabled
+        ? getMaterialTextureCanvas(workspaceMaterial.colorHex, workspaceMaterial.finish)
+        : null,
+    [workspaceMaterial.enabled, workspaceMaterial.colorHex, workspaceMaterial.finish],
+  );
+  const matOverflow = useMemo(() => {
+    if (!workspaceMaterial.enabled || shapes.length === 0) {
+      return { outCount: 0, outIds: [] as string[] };
+    }
+    const vis = new Set(layers.filter((l) => l.visible).map((l) => l.id));
+    return checkShapesOutsideMaterial(shapes, matBounds, vis);
+  }, [workspaceMaterial.enabled, shapes, layers, matBounds]);
+  const proofMirrorActive =
+    materialPreviewMode && Boolean(machineSettings.vinyl?.mirrorHorizontal) && materialPreviewFlipH;
+  const proofCenterX = clampedMatBounds
+    ? mmToCanvasX((clampedMatBounds.minX + clampedMatBounds.maxX) / 2)
+    : matX + matW / 2;
   const showFillHatch = appSettings.showFillHatch;
   const dimNonOutput = appSettings.dimNonOutputLayers;
   const editingOverlayActive =
@@ -1274,6 +1538,10 @@ export function CanvasWorkspace() {
         e.preventDefault();
         finishPenPath(false);
       } else if (e.key === "Escape") {
+        if (materialPreviewMode) {
+          setMaterialPreviewMode(false);
+          return;
+        }
         setDraft(null);
         setPenAnchors([]);
         setArcDraft(null);
@@ -1415,6 +1683,8 @@ export function CanvasWorkspace() {
     finishPenPath,
     deleteSelectedShape,
     setActiveTool,
+    materialPreviewMode,
+    setMaterialPreviewMode,
     undo,
     redo,
     copySelected,
@@ -1461,6 +1731,12 @@ export function CanvasWorkspace() {
     if (sel.length === 0) return null;
     return getSelectionBounds(sel);
   }, [selectedShapeIds, selectedShapeId, shapes]);
+
+  useEffect(() => {
+    if (!hudInteractionActiveRef.current) {
+      setDimLinesVisible(true);
+    }
+  }, [rulerSelectionBounds, setDimLinesVisible]);
 
   // Drag-out guide creation from fixed rulers
   useEffect(() => {
@@ -2188,6 +2464,7 @@ export function CanvasWorkspace() {
     }
 
     if (isPanning && panStartRef.current) {
+      hideCursorHud();
       setStagePos({
         x: panStartRef.current.stageX + (pointer.x - panStartRef.current.pointerX),
         y: panStartRef.current.stageY + (pointer.y - panStartRef.current.pointerY),
@@ -2375,7 +2652,33 @@ export function CanvasWorkspace() {
     }
 
     if (draft) {
+      hideCursorHud();
       setDraft({ ...draft, curX: mm.x, curY: mm.y });
+      return;
+    }
+
+    if (materialPreviewMode) {
+      hideCursorHud();
+      return;
+    }
+
+    if (activeTool === "select" && !hudInteractionActiveRef.current && !spaceDown) {
+      const hoveredId = hoveredShapeIdRef.current;
+      if (hoveredId) {
+        const hoveredShape = shapes.find((sh) => sh.id === hoveredId);
+        if (hoveredShape) {
+          const b =
+            selectedShapeIds.length > 1 && selectedSet.has(hoveredId) && multiSelectionBounds
+              ? multiSelectionBounds
+              : getShapeBounds(hoveredShape);
+          updateCursorHud(pointer.x, pointer.y, b.minX, b.minY, b.maxX, b.maxY);
+        } else {
+          hoveredShapeIdRef.current = null;
+          hideCursorHud();
+        }
+      } else {
+        hideCursorHud();
+      }
     }
   };
 
@@ -2824,7 +3127,7 @@ export function CanvasWorkspace() {
             // İnce ızgara çizgileri (çok uzak zoom'da çamurlaşmayı önle)
             if (minorPx >= 3.5) {
               ctx.save();
-              ctx.strokeStyle = preset.colors.gridMinor;
+              ctx.strokeStyle = matIsDark ? "rgba(255,255,255,0.20)" : preset.colors.gridMinor;
               ctx.globalAlpha = minorOpacity;
               ctx.lineWidth = 0.7 / scale;
               ctx.beginPath();
@@ -2848,7 +3151,7 @@ export function CanvasWorkspace() {
 
             // Ana ızgara çizgileri
             ctx.save();
-            ctx.strokeStyle = preset.colors.gridMajor;
+            ctx.strokeStyle = matIsDark ? "rgba(255,255,255,0.34)" : preset.colors.gridMajor;
             ctx.globalAlpha = majorOpacity;
             ctx.lineWidth = 1.1 / scale;
             ctx.beginPath();
@@ -2933,6 +3236,7 @@ export function CanvasWorkspace() {
     originFlipX,
     originFlipY,
     showRulers,
+    matIsDark,
   ]);
 
   const registerRef = useCallback((id: string, node: Konva.Node | null) => {
@@ -3070,19 +3374,68 @@ export function CanvasWorkspace() {
   const rasterActionRef = useRef<{
     onSelect: (shapeId: string, e: Konva.KonvaEventObject<MouseEvent>) => void;
     onContextMenu: (shapeId: string, e: Konva.KonvaEventObject<PointerEvent>) => void;
+    onMouseEnter: (shapeId: string) => void;
+    onMouseLeave: (shapeId: string) => void;
+    onDragStart: (shape: ImageShape) => void;
+    onDragMove: (shape: ImageShape, isSelected: boolean, e: Konva.KonvaEventObject<DragEvent>) => void;
     onDragEnd: (shape: ImageShape, isSelected: boolean, e: Konva.KonvaEventObject<DragEvent>) => void;
+    onTransformStart: (shape: ImageShape) => void;
+    onTransform: (shape: ImageShape, e: Konva.KonvaEventObject<Event>) => void;
     onTransformEnd: (shape: ImageShape, e: Konva.KonvaEventObject<Event>) => void;
   }>({
     onSelect: () => {},
     onContextMenu: () => {},
+    onMouseEnter: () => {},
+    onMouseLeave: () => {},
+    onDragStart: () => {},
+    onDragMove: () => {},
     onDragEnd: () => {},
+    onTransformStart: () => {},
+    onTransform: () => {},
     onTransformEnd: () => {},
   });
 
   rasterActionRef.current = {
     onSelect: (shapeId, e) => handleShapeClick(shapeId, e),
     onContextMenu: (shapeId, e) => handleShapeContextMenu(shapeId, e),
+    onMouseEnter: (shapeId) => {
+      if (activeTool === "select") hoveredShapeIdRef.current = shapeId;
+    },
+    onMouseLeave: (shapeId) => {
+      if (hoveredShapeIdRef.current === shapeId) {
+        hoveredShapeIdRef.current = null;
+        if (!hudInteractionActiveRef.current) hideCursorHud();
+      }
+    },
+    onDragStart: () => {
+      hudInteractionActiveRef.current = true;
+      setDimLinesVisible(false);
+    },
+    onDragMove: (shape, isSelected, e) => {
+      const node = e.target;
+      const dxMm = canvasToMmX(node.x()) - (shape.x + shape.width / 2);
+      const dyMm = canvasToMmY(node.y(), workHeightMm) - (shape.y + shape.height / 2);
+      if (selectedShapeIds.length > 1 && isSelected && multiSelectionBounds) {
+        updateCursorHudFromStage(
+          multiSelectionBounds.minX + dxMm,
+          multiSelectionBounds.minY + dyMm,
+          multiSelectionBounds.maxX + dxMm,
+          multiSelectionBounds.maxY + dyMm,
+          e.evt.altKey ? "Kopyala" : undefined,
+        );
+      } else {
+        updateCursorHudFromStage(
+          shape.x + dxMm,
+          shape.y + dyMm,
+          shape.x + dxMm + shape.width,
+          shape.y + dyMm + shape.height,
+        );
+      }
+    },
     onDragEnd: (shape, isSelected, e) => {
+      hudInteractionActiveRef.current = false;
+      setDimLinesVisible(true);
+      hideCursorHud();
       const node = e.target;
       const cxPx = mmToCanvasX(shape.x + shape.width / 2);
       const cyPx = mmToCanvasY(shape.y + shape.height / 2, workHeightMm);
@@ -3102,7 +3455,38 @@ export function CanvasWorkspace() {
         });
       }
     },
+    onTransformStart: () => {
+      hudInteractionActiveRef.current = true;
+      setDimLinesVisible(false);
+    },
+    onTransform: (shape, e) => {
+      const node = e.target;
+      const wPx = shape.width * PX_PER_MM;
+      const nextW = Math.max(2, (wPx * Math.abs(node.scaleX())) / PX_PER_MM);
+      const effNatW = shape.naturalWidth * (shape.crop?.width ?? 1);
+      const effNatH = shape.naturalHeight * (shape.crop?.height ?? 1);
+      const aspect =
+        effNatW > 0 && effNatH > 0
+          ? effNatH / effNatW
+          : shape.height / Math.max(0.5, shape.width);
+      const nextH = Math.max(2, nextW * aspect);
+      const nextCxMm = canvasToMmX(node.x());
+      const nextCyMm = canvasToMmY(node.y(), workHeightMm);
+      const nextRot = konvaDegToMachineDeg(node.rotation());
+      const extra =
+        Math.abs(nextRot - shape.rotation) > 0.05 ? `${nextRot.toFixed(1)}°` : undefined;
+      updateCursorHudFromStage(
+        nextCxMm - nextW / 2,
+        nextCyMm - nextH / 2,
+        nextCxMm + nextW / 2,
+        nextCyMm + nextH / 2,
+        extra,
+      );
+    },
     onTransformEnd: (shape, e) => {
+      hudInteractionActiveRef.current = false;
+      setDimLinesVisible(true);
+      hideCursorHud();
       const node = e.target;
       const wPx = shape.width * PX_PER_MM;
       const nextW = Math.max(2, (wPx * Math.abs(node.scaleX())) / PX_PER_MM);
@@ -3138,9 +3522,35 @@ export function CanvasWorkspace() {
       rasterActionRef.current.onContextMenu(shapeId, e),
     [],
   );
+  const onRasterMouseEnter = useCallback(
+    (shapeId: string) => rasterActionRef.current.onMouseEnter(shapeId),
+    [],
+  );
+  const onRasterMouseLeave = useCallback(
+    (shapeId: string) => rasterActionRef.current.onMouseLeave(shapeId),
+    [],
+  );
+  const onRasterDragStart = useCallback(
+    (shape: ImageShape) => rasterActionRef.current.onDragStart(shape),
+    [],
+  );
+  const onRasterDragMove = useCallback(
+    (shape: ImageShape, isSelected: boolean, e: Konva.KonvaEventObject<DragEvent>) =>
+      rasterActionRef.current.onDragMove(shape, isSelected, e),
+    [],
+  );
   const onRasterDragEnd = useCallback(
     (shape: ImageShape, isSelected: boolean, e: Konva.KonvaEventObject<DragEvent>) =>
       rasterActionRef.current.onDragEnd(shape, isSelected, e),
+    [],
+  );
+  const onRasterTransformStart = useCallback(
+    (shape: ImageShape) => rasterActionRef.current.onTransformStart(shape),
+    [],
+  );
+  const onRasterTransform = useCallback(
+    (shape: ImageShape, e: Konva.KonvaEventObject<Event>) =>
+      rasterActionRef.current.onTransform(shape, e),
     [],
   );
   const onRasterTransformEnd = useCallback(
@@ -3203,10 +3613,23 @@ export function CanvasWorkspace() {
         onClick={(e) => handleShapeClick(shape.id, e)}
         onDblClick={(e) => handleShapeDblClick(shape.id, e)}
         onContextMenu={(e) => handleShapeContextMenu(shape.id, e)}
-        onDragStart={() => beginLiveFillSync(shape.id)}
+        onMouseEnter={() => {
+          if (activeTool === "select") hoveredShapeIdRef.current = shape.id;
+        }}
+        onMouseLeave={() => {
+          if (hoveredShapeIdRef.current === shape.id) {
+            hoveredShapeIdRef.current = null;
+            if (!hudInteractionActiveRef.current) hideCursorHud();
+          }
+        }}
+        onDragStart={() => {
+          hudInteractionActiveRef.current = true;
+          setDimLinesVisible(false);
+          beginLiveFillSync(shape.id);
+        }}
         onDragMove={(e) => {
+          const node = e.target;
           if (!e.evt.altKey && selectedShapeIds.length <= 1) {
-            const node = e.target;
             const curCx = canvasToMmX(node.x());
             const curCy = canvasToMmY(node.y(), workHeightMm);
             const dragB = {
@@ -3231,9 +3654,32 @@ export function CanvasWorkspace() {
           } else if (smartGuides.length > 0) {
             setSmartGuides([]);
           }
+          const finalCx = canvasToMmX(node.x());
+          const finalCy = canvasToMmY(node.y(), workHeightMm);
+          if (selectedShapeIds.length > 1 && selectedSet.has(shape.id) && multiSelectionBounds) {
+            const dxMm = finalCx - (shape.x + shape.width / 2);
+            const dyMm = finalCy - (shape.y + shape.height / 2);
+            updateCursorHudFromStage(
+              multiSelectionBounds.minX + dxMm,
+              multiSelectionBounds.minY + dyMm,
+              multiSelectionBounds.maxX + dxMm,
+              multiSelectionBounds.maxY + dyMm,
+              e.evt.altKey ? "Kopyala" : undefined,
+            );
+          } else {
+            updateCursorHudFromStage(
+              finalCx - shape.width / 2,
+              finalCy - shape.height / 2,
+              finalCx + shape.width / 2,
+              finalCy + shape.height / 2,
+            );
+          }
           updateLiveFillSync(shape.id);
         }}
         onDragEnd={(e) => {
+          hudInteractionActiveRef.current = false;
+          setDimLinesVisible(true);
+          hideCursorHud();
           setSmartGuides([]);
           endLiveFillSync(shape.id);
           const node = e.target;
@@ -3253,9 +3699,33 @@ export function CanvasWorkspace() {
             });
           }
         }}
-        onTransformStart={() => beginLiveFillSync(shape.id)}
-        onTransform={() => updateLiveFillSync(shape.id)}
+        onTransformStart={() => {
+          hudInteractionActiveRef.current = true;
+          setDimLinesVisible(false);
+          beginLiveFillSync(shape.id);
+        }}
+        onTransform={(e) => {
+          const node = e.target;
+          const nextW = Math.max(0.5, (wPx * Math.abs(node.scaleX())) / PX_PER_MM);
+          const nextH = Math.max(0.5, (hPx * Math.abs(node.scaleY())) / PX_PER_MM);
+          const nextCxMm = canvasToMmX(node.x());
+          const nextCyMm = canvasToMmY(node.y(), workHeightMm);
+          const nextRot = konvaDegToMachineDeg(node.rotation());
+          const extra =
+            Math.abs(nextRot - shape.rotation) > 0.05 ? `${nextRot.toFixed(1)}°` : undefined;
+          updateCursorHudFromStage(
+            nextCxMm - nextW / 2,
+            nextCyMm - nextH / 2,
+            nextCxMm + nextW / 2,
+            nextCyMm + nextH / 2,
+            extra,
+          );
+          updateLiveFillSync(shape.id);
+        }}
         onTransformEnd={(e) => {
+          hudInteractionActiveRef.current = false;
+          setDimLinesVisible(true);
+          hideCursorHud();
           endLiveFillSync(shape.id);
           const node = e.target;
           const nextW = Math.max(0.5, (wPx * Math.abs(node.scaleX())) / PX_PER_MM);
@@ -3384,6 +3854,9 @@ export function CanvasWorkspace() {
       nonOutputDimmed: false,
     };
     const isSelected = selectedSet.has(shape.id);
+    if (useCutoutMask && shape.type !== "image" && !style.showFill) {
+      return null;
+    }
     const strokeWidth = ((isSelected ? 2.1 : 1.5) * (isSelected ? 1 : style.strokeWidthFactor)) / scale;
     const effectiveOpacity = isSelected ? 1 : style.strokeOpacity;
     const canDrag = activeTool === "select" && !spaceDown && !shape.locked;
@@ -3410,7 +3883,44 @@ export function CanvasWorkspace() {
           draggable={canDrag}
           onClick={(e) => handleShapeClick(shape.id, e)}
           onContextMenu={(e) => handleShapeContextMenu(shape.id, e)}
+          onMouseEnter={() => {
+            if (activeTool === "select") hoveredShapeIdRef.current = shape.id;
+          }}
+          onMouseLeave={() => {
+            if (hoveredShapeIdRef.current === shape.id) {
+              hoveredShapeIdRef.current = null;
+              if (!hudInteractionActiveRef.current) hideCursorHud();
+            }
+          }}
+          onDragStart={() => {
+            hudInteractionActiveRef.current = true;
+            setDimLinesVisible(false);
+          }}
+          onDragMove={(e) => {
+            const node = e.target;
+            const dxMm = canvasToMmX(node.x());
+            const dyMm = -node.y() / PX_PER_MM;
+            if (selectedShapeIds.length > 1 && isSelected && multiSelectionBounds) {
+              updateCursorHudFromStage(
+                multiSelectionBounds.minX + dxMm,
+                multiSelectionBounds.minY + dyMm,
+                multiSelectionBounds.maxX + dxMm,
+                multiSelectionBounds.maxY + dyMm,
+                e.evt.altKey ? "Kopyala" : undefined,
+              );
+            } else {
+              updateCursorHudFromStage(
+                Math.min(shape.x1, shape.x2) + dxMm,
+                Math.min(shape.y1, shape.y2) + dyMm,
+                Math.max(shape.x1, shape.x2) + dxMm,
+                Math.max(shape.y1, shape.y2) + dyMm,
+              );
+            }
+          }}
           onDragEnd={(e) => {
+            hudInteractionActiveRef.current = false;
+            setDimLinesVisible(true);
+            hideCursorHud();
             const node = e.target;
             const dxMm = canvasToMmX(node.x());
             const dyMm = -node.y() / PX_PER_MM;
@@ -3443,7 +3953,7 @@ export function CanvasWorkspace() {
         <RasterImageNode
           key={shape.id}
           shape={shape}
-          isSelected={isSelected}
+          isSelected={materialPreviewMode ? false : isSelected}
           isVinylMode={isVinylMode}
           scale={scale}
           workHeightMm={workHeightMm}
@@ -3452,7 +3962,13 @@ export function CanvasWorkspace() {
           registerRef={registerRef}
           onSelect={onRasterSelect}
           onContextMenu={onRasterContextMenu}
+          onMouseEnter={onRasterMouseEnter}
+          onMouseLeave={onRasterMouseLeave}
+          onDragStart={onRasterDragStart}
+          onDragMove={onRasterDragMove}
           onDragEnd={onRasterDragEnd}
+          onTransformStart={onRasterTransformStart}
+          onTransform={onRasterTransform}
           onTransformEnd={onRasterTransformEnd}
         />
       );
@@ -3466,10 +3982,14 @@ export function CanvasWorkspace() {
     const hPx = shape.height * PX_PER_MM;
     const konvaRot = machineDegToKonvaDeg(shape.rotation);
 
-    const handleDragStart = () => beginLiveFillSync(shape.id);
+    const handleDragStart = () => {
+      hudInteractionActiveRef.current = true;
+      setDimLinesVisible(false);
+      beginLiveFillSync(shape.id);
+    };
     const handleDragMove = (e: Konva.KonvaEventObject<DragEvent>) => {
+      const node = e.target;
       if (!e.evt.altKey && selectedShapeIds.length <= 1) {
-        const node = e.target;
         const curCx = canvasToMmX(node.x());
         const curCy = canvasToMmY(node.y(), workHeightMm);
         const dragB = {
@@ -3494,9 +4014,32 @@ export function CanvasWorkspace() {
       } else if (smartGuides.length > 0) {
         setSmartGuides([]);
       }
+      const finalCx = canvasToMmX(node.x());
+      const finalCy = canvasToMmY(node.y(), workHeightMm);
+      if (selectedShapeIds.length > 1 && isSelected && multiSelectionBounds) {
+        const dxMm = finalCx - cxMm;
+        const dyMm = finalCy - cyMm;
+        updateCursorHudFromStage(
+          multiSelectionBounds.minX + dxMm,
+          multiSelectionBounds.minY + dyMm,
+          multiSelectionBounds.maxX + dxMm,
+          multiSelectionBounds.maxY + dyMm,
+          e.evt.altKey ? "Kopyala" : undefined,
+        );
+      } else {
+        updateCursorHudFromStage(
+          finalCx - shape.width / 2,
+          finalCy - shape.height / 2,
+          finalCx + shape.width / 2,
+          finalCy + shape.height / 2,
+        );
+      }
       updateLiveFillSync(shape.id);
     };
     const handleDragEnd = (e: Konva.KonvaEventObject<DragEvent>) => {
+      hudInteractionActiveRef.current = false;
+      setDimLinesVisible(true);
+      hideCursorHud();
       setSmartGuides([]);
       endLiveFillSync(shape.id);
       const node = e.target;
@@ -3517,9 +4060,33 @@ export function CanvasWorkspace() {
       }
     };
 
-    const handleTransformStart = () => beginLiveFillSync(shape.id);
-    const handleTransform = () => updateLiveFillSync(shape.id);
+    const handleTransformStart = () => {
+      hudInteractionActiveRef.current = true;
+      setDimLinesVisible(false);
+      beginLiveFillSync(shape.id);
+    };
+    const handleTransform = (e: Konva.KonvaEventObject<Event>) => {
+      const node = e.target;
+      const nextW = Math.max(0.5, (wPx * Math.abs(node.scaleX())) / PX_PER_MM);
+      const nextH = Math.max(0.5, (hPx * Math.abs(node.scaleY())) / PX_PER_MM);
+      const nextCxMm = canvasToMmX(node.x());
+      const nextCyMm = canvasToMmY(node.y(), workHeightMm);
+      const nextRot = konvaDegToMachineDeg(node.rotation());
+      const extra =
+        Math.abs(nextRot - shape.rotation) > 0.05 ? `${nextRot.toFixed(1)}°` : undefined;
+      updateCursorHudFromStage(
+        nextCxMm - nextW / 2,
+        nextCyMm - nextH / 2,
+        nextCxMm + nextW / 2,
+        nextCyMm + nextH / 2,
+        extra,
+      );
+      updateLiveFillSync(shape.id);
+    };
     const handleTransformEnd = (e: Konva.KonvaEventObject<Event>) => {
+      hudInteractionActiveRef.current = false;
+      setDimLinesVisible(true);
+      hideCursorHud();
       endLiveFillSync(shape.id);
       const node = e.target;
       const nextW = Math.max(0.5, (wPx * Math.abs(node.scaleX())) / PX_PER_MM);
@@ -3576,6 +4143,15 @@ export function CanvasWorkspace() {
           draggable={canDrag}
           onClick={(e) => handleShapeClick(shape.id, e)}
           onContextMenu={(e) => handleShapeContextMenu(shape.id, e)}
+          onMouseEnter={() => {
+            if (activeTool === "select") hoveredShapeIdRef.current = shape.id;
+          }}
+          onMouseLeave={() => {
+            if (hoveredShapeIdRef.current === shape.id) {
+              hoveredShapeIdRef.current = null;
+              if (!hudInteractionActiveRef.current) hideCursorHud();
+            }
+          }}
           onDragStart={handleDragStart}
           onDragMove={handleDragMove}
           onDragEnd={handleDragEnd}
@@ -3604,6 +4180,15 @@ export function CanvasWorkspace() {
         draggable={canDrag}
         onClick={(e) => handleShapeClick(shape.id, e)}
         onContextMenu={(e) => handleShapeContextMenu(shape.id, e)}
+        onMouseEnter={() => {
+          if (activeTool === "select") hoveredShapeIdRef.current = shape.id;
+        }}
+        onMouseLeave={() => {
+          if (hoveredShapeIdRef.current === shape.id) {
+            hoveredShapeIdRef.current = null;
+            if (!hudInteractionActiveRef.current) hideCursorHud();
+          }
+        }}
         onDragStart={handleDragStart}
         onDragMove={handleDragMove}
         onDragEnd={handleDragEnd}
@@ -4550,6 +5135,8 @@ export function CanvasWorkspace() {
           onMouseLeave={() => {
             if (cursorMarkerHRef.current) cursorMarkerHRef.current.style.opacity = "0";
             if (cursorMarkerVRef.current) cursorMarkerVRef.current.style.opacity = "0";
+            hoveredShapeIdRef.current = null;
+            if (!hudInteractionActiveRef.current) hideCursorHud();
           }}
           className={`flex-1 min-w-0 min-h-0 relative overflow-hidden ${cursorClass}`}
         >
@@ -4632,11 +5219,174 @@ export function CanvasWorkspace() {
               y={0}
               width={boardW}
               height={boardH}
-              fill={preset.colors.canvasBg}
+              fill={materialPreviewMode ? (preset.isLight ? "#e2e8f0" : "#0b1120") : preset.colors.canvasBg}
               stroke={preset.colors.border}
               strokeWidth={1.5 / scale}
             />
-            {camOverlayImg && (machineSettings.cameraCalibration?.showOverlay ?? true) && (
+            {!materialPreviewMode && workspaceMaterial.enabled && (
+              <Group listening={false}>
+                <Rect
+                  x={matX}
+                  y={matY}
+                  width={matW}
+                  height={matH}
+                  fill={matTextureCanvas ? undefined : workspaceMaterial.colorHex}
+                  fillPatternImage={
+                    matTextureCanvas ? (matTextureCanvas as unknown as HTMLImageElement) : undefined
+                  }
+                  fillPatternScale={{ x: 1 / scale, y: 1 / scale }}
+                  opacity={workspaceMaterial.sheetOpacity}
+                  shadowColor="rgba(0,0,0,0.12)"
+                  shadowBlur={8 / scale}
+                  shadowOffsetY={2 / scale}
+                  stroke={matOverflow.outCount > 0 ? "#EF4444" : effectiveAccent}
+                  strokeWidth={(matOverflow.outCount > 0 ? 1.8 : 1.1) / scale}
+                  dash={matOverflow.outCount > 0 ? [6 / scale, 4 / scale] : undefined}
+                />
+                {workspaceMaterial.finish === "glossy" && (
+                  <Rect
+                    x={matX}
+                    y={matY}
+                    width={matW}
+                    height={matH}
+                    fillLinearGradientStartPoint={{ x: 0, y: 0 }}
+                    fillLinearGradientEndPoint={{ x: matW, y: matH }}
+                    fillLinearGradientColorStops={[
+                      0,
+                      "rgba(255,255,255,0.26)",
+                      0.35,
+                      "rgba(255,255,255,0.06)",
+                      0.55,
+                      "rgba(255,255,255,0)",
+                      0.78,
+                      "rgba(255,255,255,0.12)",
+                      1,
+                      "rgba(255,255,255,0)",
+                    ]}
+                    listening={false}
+                  />
+                )}
+                <Text
+                  x={matX + 5 / scale}
+                  y={matY + 4 / scale}
+                  text={`${workspaceMaterial.name} · ${Math.round(matBounds.width)}×${Math.round(matBounds.height)} mm`}
+                  fontSize={10 / scale}
+                  fill={matIsDark ? "rgba(255,255,255,0.72)" : "rgba(15,23,42,0.58)"}
+                  listening={false}
+                />
+              </Group>
+            )}
+            {materialPreviewMode && clampedMatBounds && useCutoutMask && (
+              <Shape
+                listening={false}
+                perfectDrawEnabled={false}
+                sceneFunc={(ctx) => {
+                  const rawCtx = ctx._context as CanvasRenderingContext2D;
+                  rawCtx.save();
+                  rawCtx.beginPath();
+                  rawCtx.rect(cMatX, cMatY, cMatW, cMatH);
+                  rawCtx.clip();
+                  if (proofMirrorActive) {
+                    rawCtx.translate(proofCenterX, 0);
+                    rawCtx.scale(-1, 1);
+                    rawCtx.translate(-proofCenterX, 0);
+                  }
+                  let fillStyle: string | CanvasPattern = workspaceMaterial.enabled
+                    ? workspaceMaterial.colorHex
+                    : "#FFFFFF";
+                  if (workspaceMaterial.enabled && matTextureCanvas) {
+                    const pat = rawCtx.createPattern(matTextureCanvas, "repeat");
+                    if (pat) {
+                      pat.setTransform(new DOMMatrix().scaleSelf(1 / scale, 1 / scale));
+                      fillStyle = pat;
+                    }
+                  }
+                  for (const shapePath of proofOuterShapePaths) {
+                    rawCtx.save();
+                    rawCtx.shadowColor = "rgba(0,0,0,0.28)";
+                    rawCtx.shadowBlur = 18 / scale;
+                    rawCtx.shadowOffsetY = 5 / scale;
+                    rawCtx.fillStyle = fillStyle;
+                    rawCtx.fill(shapePath, "evenodd");
+                    rawCtx.restore();
+
+                    if (workspaceMaterial.enabled && workspaceMaterial.finish === "glossy") {
+                      rawCtx.save();
+                      rawCtx.clip(shapePath, "evenodd");
+                      const sheen = rawCtx.createLinearGradient(cMatX, cMatY, cMatX + cMatW, cMatY + cMatH);
+                      sheen.addColorStop(0, "rgba(255,255,255,0.26)");
+                      sheen.addColorStop(0.35, "rgba(255,255,255,0.06)");
+                      sheen.addColorStop(0.55, "rgba(255,255,255,0)");
+                      sheen.addColorStop(0.78, "rgba(255,255,255,0.12)");
+                      sheen.addColorStop(1, "rgba(255,255,255,0)");
+                      rawCtx.fillStyle = sheen;
+                      rawCtx.fillRect(cMatX, cMatY, cMatW, cMatH);
+                      rawCtx.restore();
+                    }
+
+                    rawCtx.strokeStyle = matIsDark
+                      ? "rgba(255,255,255,0.24)"
+                      : "rgba(15,23,42,0.24)";
+                    rawCtx.lineWidth = 1 / scale;
+                    rawCtx.stroke(shapePath);
+                  }
+                  rawCtx.restore();
+                }}
+              />
+            )}
+            {materialPreviewMode && clampedMatBounds && !useCutoutMask && (
+              <Group listening={false}>
+                <Rect
+                  x={cMatX}
+                  y={cMatY}
+                  width={cMatW}
+                  height={cMatH}
+                  fill={
+                    workspaceMaterial.enabled && matTextureCanvas
+                      ? undefined
+                      : workspaceMaterial.enabled
+                        ? workspaceMaterial.colorHex
+                        : "#FFFFFF"
+                  }
+                  fillPatternImage={
+                    workspaceMaterial.enabled && matTextureCanvas
+                      ? (matTextureCanvas as unknown as HTMLImageElement)
+                      : undefined
+                  }
+                  fillPatternScale={{ x: 1 / scale, y: 1 / scale }}
+                  opacity={1}
+                  shadowColor="rgba(0,0,0,0.32)"
+                  shadowBlur={24 / scale}
+                  shadowOffsetY={7 / scale}
+                  stroke="rgba(15,23,42,0.22)"
+                  strokeWidth={1.0 / scale}
+                />
+                {workspaceMaterial.enabled && workspaceMaterial.finish === "glossy" && (
+                  <Rect
+                    x={cMatX}
+                    y={cMatY}
+                    width={cMatW}
+                    height={cMatH}
+                    fillLinearGradientStartPoint={{ x: 0, y: 0 }}
+                    fillLinearGradientEndPoint={{ x: cMatW, y: cMatH }}
+                    fillLinearGradientColorStops={[
+                      0,
+                      "rgba(255,255,255,0.26)",
+                      0.35,
+                      "rgba(255,255,255,0.06)",
+                      0.55,
+                      "rgba(255,255,255,0)",
+                      0.78,
+                      "rgba(255,255,255,0.12)",
+                      1,
+                      "rgba(255,255,255,0)",
+                    ]}
+                    listening={false}
+                  />
+                )}
+              </Group>
+            )}
+            {!materialPreviewMode && camOverlayImg && (machineSettings.cameraCalibration?.showOverlay ?? true) && (
               <KonvaImage
                 image={camOverlayImg}
                 x={mmToCanvasX(machineSettings.cameraCalibration?.shiftXMm ?? 0)}
@@ -4647,154 +5397,200 @@ export function CanvasWorkspace() {
                 listening={false}
               />
             )}
-            {gridLines}
+            {!materialPreviewMode && gridLines}
 
             {/* Makine Orijini (Home 0,0) - Kırmızı Kare & Eksen Okları */}
-            <Line
-              points={[originPxX, originPxY, originPxX + xDir * (28 / scale), originPxY]}
-              stroke="#EF4444"
-              strokeWidth={2 / scale}
-              listening={false}
-            />
-            <Line
-              points={[originPxX, originPxY, originPxX, originPxY + yDir * (28 / scale)]}
-              stroke="#10B981"
-              strokeWidth={2 / scale}
-              listening={false}
-            />
-            <Rect
-              x={originPxX - 4 / scale}
-              y={originPxY - 4 / scale}
-              width={8 / scale}
-              height={8 / scale}
-              fill="#EF4444"
-              stroke="#FFFFFF"
-              strokeWidth={0.8 / scale}
-              listening={false}
-            />
-            <Text
-              x={originFlipX ? originPxX - 32 / scale : originPxX + 6 / scale}
-              y={originFlipY ? originPxY + 6 / scale : originPxY - 16 / scale}
-              text="(0,0)"
-              fontSize={9 / scale}
-              fill={preset.colors.muted}
-              listening={false}
-            />
+            {!materialPreviewMode && (
+              <>
+                <Line
+                  points={[originPxX, originPxY, originPxX + xDir * (28 / scale), originPxY]}
+                  stroke="#EF4444"
+                  strokeWidth={2 / scale}
+                  listening={false}
+                />
+                <Line
+                  points={[originPxX, originPxY, originPxX, originPxY + yDir * (28 / scale)]}
+                  stroke="#10B981"
+                  strokeWidth={2 / scale}
+                  listening={false}
+                />
+                <Rect
+                  x={originPxX - 4 / scale}
+                  y={originPxY - 4 / scale}
+                  width={8 / scale}
+                  height={8 / scale}
+                  fill="#EF4444"
+                  stroke="#FFFFFF"
+                  strokeWidth={0.8 / scale}
+                  listening={false}
+                />
+                <Text
+                  x={originFlipX ? originPxX - 32 / scale : originPxX + 6 / scale}
+                  y={originFlipY ? originPxY + 6 / scale : originPxY - 16 / scale}
+                  text="(0,0)"
+                  fontSize={9 / scale}
+                  fill={preset.colors.muted}
+                  listening={false}
+                />
 
-            {/* Aktif İş Orijini Göstergesi (Yeşil) */}
-            {machineSettings.startFrom === "absolute" && (
-              <Ellipse
-                x={originPxX}
-                y={originPxY}
-                radiusX={7 / scale}
-                radiusY={7 / scale}
-                stroke="#10B981"
-                strokeWidth={1.6 / scale}
-                listening={false}
-              />
-            )}
-            {machineSettings.startFrom === "user_origin" && (
-              <Group x={uoPxX} y={uoPxY} listening={false}>
-                <Ellipse radiusX={6.5 / scale} radiusY={6.5 / scale} stroke="#10B981" strokeWidth={1.6 / scale} />
-                <Line points={[-9 / scale, 0, 9 / scale, 0]} stroke="#10B981" strokeWidth={1.2 / scale} />
-                <Line points={[0, -9 / scale, 0, 9 / scale]} stroke="#10B981" strokeWidth={1.2 / scale} />
-                <Text x={8 / scale} y={-12 / scale} text="UO" fontSize={9 / scale} fill="#10B981" />
-              </Group>
-            )}
-            {activeJobAnchorPx && (
-              <Ellipse
-                x={activeJobAnchorPx.x}
-                y={activeJobAnchorPx.y}
-                radiusX={4.5 / scale}
-                radiusY={4.5 / scale}
-                fill="#10B981"
-                stroke="#FFFFFF"
-                strokeWidth={1 / scale}
-                listening={false}
-              />
+                {/* Aktif İş Orijini Göstergesi (Yeşil) */}
+                {machineSettings.startFrom === "absolute" && (
+                  <Ellipse
+                    x={originPxX}
+                    y={originPxY}
+                    radiusX={7 / scale}
+                    radiusY={7 / scale}
+                    stroke="#10B981"
+                    strokeWidth={1.6 / scale}
+                    listening={false}
+                  />
+                )}
+                {machineSettings.startFrom === "user_origin" && (
+                  <Group x={uoPxX} y={uoPxY} listening={false}>
+                    <Ellipse radiusX={6.5 / scale} radiusY={6.5 / scale} stroke="#10B981" strokeWidth={1.6 / scale} />
+                    <Line points={[-9 / scale, 0, 9 / scale, 0]} stroke="#10B981" strokeWidth={1.2 / scale} />
+                    <Line points={[0, -9 / scale, 0, 9 / scale]} stroke="#10B981" strokeWidth={1.2 / scale} />
+                    <Text x={8 / scale} y={-12 / scale} text="UO" fontSize={9 / scale} fill="#10B981" />
+                  </Group>
+                )}
+                {activeJobAnchorPx && (
+                  <Ellipse
+                    x={activeJobAnchorPx.x}
+                    y={activeJobAnchorPx.y}
+                    radiusX={4.5 / scale}
+                    radiusY={4.5 / scale}
+                    fill="#10B981"
+                    stroke="#FFFFFF"
+                    strokeWidth={1 / scale}
+                    listening={false}
+                  />
+                )}
+              </>
             )}
           </Layer>
 
           {/* Katman Bazlı Even-Odd Dolgu Arka Plan Katmanı */}
           <Layer ref={fillBackdropLayerRef} listening={false} hitGraphEnabled={false}>
-            {renderMode !== "wireframe" &&
-              layers.map((layer) => {
-                if (!layer.visible) return null;
-                const lInfo = layerMap.get(layer.id);
-                if (!lInfo || !lInfo.style.showFill) return null;
-                const layerShapes = shapesByLayer.get(layer.id);
-                if (!layerShapes || layerShapes.length === 0) return null;
-                const style = lInfo.style;
-                return (
-                  <Shape
-                    key={`fill-backdrop-${layer.id}-${renderMode}-${showFillHatch ? 1 : 0}-${layer.fillAngleDeg ?? 0}-${layer.crossHatch ? 1 : 0}-${style.fillRgba}-${scale}`}
-                    listening={false}
-                    perfectDrawEnabled={false}
-                    shadowForStrokeEnabled={false}
-                    sceneFunc={(ctx) => {
-                      const composite = buildLayerCompositeFillPath(
-                        layerShapes,
-                        localFillPaths,
-                        workHeightMm,
-                        liveDraggingIdsRef.current,
-                        shapeRefs.current,
-                      );
-                      if (!composite) return;
-                      const rawCtx = ctx._context as CanvasRenderingContext2D;
-                      const { path, bounds } = composite;
+            <Group
+              clipFunc={materialPreviewMode ? proofClipFunc : undefined}
+              x={proofMirrorActive ? proofCenterX : 0}
+              y={0}
+              offsetX={proofMirrorActive ? proofCenterX : 0}
+              scaleX={proofMirrorActive ? -1 : 1}
+            >
+              {effectiveRenderMode !== "wireframe" &&
+                layers.map((layer) => {
+                  if (!layer.visible) return null;
+                  const lInfo = layerMap.get(layer.id);
+                  if (!lInfo || !lInfo.style.showFill) return null;
+                  const layerShapes = shapesByLayer.get(layer.id);
+                  if (!layerShapes || layerShapes.length === 0) return null;
+                  const style = lInfo.style;
+                  return (
+                    <Shape
+                      key={`fill-backdrop-${layer.id}-${effectiveRenderMode}-${showFillHatch ? 1 : 0}-${layer.fillAngleDeg ?? 0}-${layer.crossHatch ? 1 : 0}-${style.fillRgba}-${scale}`}
+                      listening={false}
+                      perfectDrawEnabled={false}
+                      shadowForStrokeEnabled={false}
+                      sceneFunc={(ctx) => {
+                        const composite = buildLayerCompositeFillPath(
+                          layerShapes,
+                          localFillPaths,
+                          workHeightMm,
+                          liveDraggingIdsRef.current,
+                          shapeRefs.current,
+                        );
+                        if (!composite) return;
+                        const rawCtx = ctx._context as CanvasRenderingContext2D;
+                        const { path, bounds } = composite;
 
-                      rawCtx.save();
-                      rawCtx.fillStyle = style.fillRgba;
-                      rawCtx.fill(path, "evenodd");
-
-                      if (showFillHatch && (layer.mode === "fill" || layer.mode === "fill_line")) {
                         rawCtx.save();
-                        rawCtx.clip(path, "evenodd");
-                        const tile = getHatchTileCanvas(style.hatchRgba, Boolean(layer.crossHatch));
-                        const pattern = rawCtx.createPattern(tile, "repeat");
-                        if (pattern) {
-                          const angleDeg = layer.fillAngleDeg ?? 0;
-                          pattern.setTransform(
-                            new DOMMatrix().scaleSelf(1 / scale, 1 / scale).rotateSelf(-angleDeg),
-                          );
-                          rawCtx.fillStyle = pattern;
-                          const pad = 4 / scale;
-                          rawCtx.fillRect(
-                            bounds.minX - pad,
-                            bounds.minY - pad,
-                            bounds.width + pad * 2,
-                            bounds.height + pad * 2,
-                          );
+                        rawCtx.fillStyle = style.fillRgba;
+                        rawCtx.fill(path, "evenodd");
+
+                        if (showFillHatch && (layer.mode === "fill" || layer.mode === "fill_line")) {
+                          rawCtx.save();
+                          rawCtx.clip(path, "evenodd");
+                          const tile = getHatchTileCanvas(style.hatchRgba, Boolean(layer.crossHatch));
+                          const pattern = rawCtx.createPattern(tile, "repeat");
+                          if (pattern) {
+                            const angleDeg = layer.fillAngleDeg ?? 0;
+                            pattern.setTransform(
+                              new DOMMatrix().scaleSelf(1 / scale, 1 / scale).rotateSelf(-angleDeg),
+                            );
+                            rawCtx.fillStyle = pattern;
+                            const pad = 4 / scale;
+                            rawCtx.fillRect(
+                              bounds.minX - pad,
+                              bounds.minY - pad,
+                              bounds.width + pad * 2,
+                              bounds.height + pad * 2,
+                            );
+                          }
+                          rawCtx.restore();
                         }
-                        rawCtx.restore();
-                      }
 
-                      if (layer.mode === "offset_fill") {
-                        rawCtx.save();
-                        rawCtx.clip(path, "evenodd");
-                        rawCtx.strokeStyle = style.offsetRingRgba;
-                        rawCtx.lineWidth = 4.5 / scale;
-                        rawCtx.setLineDash([]);
-                        rawCtx.stroke(path);
-                        rawCtx.strokeStyle = hexToRgba(style.baseHex, 0.22);
-                        rawCtx.lineWidth = 10.5 / scale;
-                        rawCtx.setLineDash([4 / scale, 4 / scale]);
-                        rawCtx.stroke(path);
-                        rawCtx.restore();
-                      }
+                        if (layer.mode === "offset_fill") {
+                          rawCtx.save();
+                          rawCtx.clip(path, "evenodd");
+                          rawCtx.strokeStyle = style.offsetRingRgba;
+                          rawCtx.lineWidth = 4.5 / scale;
+                          rawCtx.setLineDash([]);
+                          rawCtx.stroke(path);
+                          rawCtx.strokeStyle = hexToRgba(style.baseHex, 0.22);
+                          rawCtx.lineWidth = 10.5 / scale;
+                          rawCtx.setLineDash([4 / scale, 4 / scale]);
+                          rawCtx.stroke(path);
+                          rawCtx.restore();
+                        }
 
-                      rawCtx.restore();
-                    }}
-                  />
-                );
-              })}
+                        rawCtx.restore();
+                      }}
+                    />
+                  );
+                })}
+            </Group>
           </Layer>
 
           {/* Şekiller ve Transformer */}
-          <Layer>
-            {shapes.map(renderShape)}
-            {renderDraft()}
-            {renderPenPreview()}
+          <Layer listening={!materialPreviewMode}>
+            <Group
+              clipFunc={materialPreviewMode ? proofClipFunc : undefined}
+              x={proofMirrorActive ? proofCenterX : 0}
+              y={0}
+              offsetX={proofMirrorActive ? proofCenterX : 0}
+              scaleX={proofMirrorActive ? -1 : 1}
+            >
+              {shapes.map(renderShape)}
+              {useCutoutMask && proofKissPolys.length > 0 && (
+                <Shape
+                  listening={false}
+                  perfectDrawEnabled={false}
+                  sceneFunc={(ctx) => {
+                    const rawCtx = ctx._context as CanvasRenderingContext2D;
+                    rawCtx.save();
+                    rawCtx.strokeStyle = matIsDark
+                      ? "rgba(255,255,255,0.34)"
+                      : "rgba(15,23,42,0.28)";
+                    rawCtx.lineWidth = 0.85 / scale;
+                    rawCtx.setLineDash([4 / scale, 3 / scale]);
+                    rawCtx.beginPath();
+                    for (const poly of proofKissPolys) {
+                      const pts = poly.points;
+                      rawCtx.moveTo(mmToCanvasX(pts[0][0]), mmToCanvasY(pts[0][1], workHeightMm));
+                      for (let i = 1; i < pts.length; i++) {
+                        rawCtx.lineTo(mmToCanvasX(pts[i][0]), mmToCanvasY(pts[i][1], workHeightMm));
+                      }
+                      if (poly.closed) rawCtx.closePath();
+                    }
+                    rawCtx.stroke();
+                    rawCtx.restore();
+                  }}
+                />
+              )}
+            </Group>
+            {!materialPreviewMode && renderDraft()}
+            {!materialPreviewMode && renderPenPreview()}
             {activeTool === "arc" && arcDraft && (() => {
               const p1x = mmToCanvasX(arcDraft.p1[0]);
               const p1y = mmToCanvasY(arcDraft.p1[1], workHeightMm);
@@ -5276,6 +6072,8 @@ export function CanvasWorkspace() {
                     strokeWidth={1 / scale}
                     dash={[4 / scale, 3 / scale]}
                     onTransformStart={() => {
+                      hudInteractionActiveRef.current = true;
+                      setDimLinesVisible(false);
                       beginMultiLiveTransform(proxyCx, proxyCy, proxyW, proxyH);
                     }}
                     onTransform={(e) => {
@@ -5287,6 +6085,10 @@ export function CanvasWorkspace() {
                       const sy = n.scaleY();
                       const curCx = n.x();
                       const curCy = n.y();
+                      const curW = (snapData.w0 * Math.abs(sx)) / PX_PER_MM;
+                      const curH = (snapData.h0 * Math.abs(sy)) / PX_PER_MM;
+                      const curCxMm = canvasToMmX(curCx);
+                      const curCyMm = canvasToMmY(curCy, workHeightMm);
                       if (Math.abs(rotDeg) > 1e-3) {
                         const rad = (rotDeg * Math.PI) / 180;
                         const cos = Math.cos(rad);
@@ -5298,7 +6100,13 @@ export function CanvasWorkspace() {
                           s.node.rotation(s.rotation + rotDeg);
                         }
                         const machDeg = konvaDegToMachineDeg(rotDeg);
-                        setMultiTransformHud(`${machDeg >= 0 ? "+" : ""}${machDeg.toFixed(1)}°`);
+                        updateCursorHudFromStage(
+                          curCxMm - curW / 2,
+                          curCyMm - curH / 2,
+                          curCxMm + curW / 2,
+                          curCyMm + curH / 2,
+                          `${machDeg >= 0 ? "+" : ""}${machDeg.toFixed(1)}°`,
+                        );
                       } else {
                         for (const s of snapData.nodes) {
                           const nx = curCx + (s.x - snapData.cx0) * sx;
@@ -5307,14 +6115,20 @@ export function CanvasWorkspace() {
                           s.node.scaleX(s.scaleX * sx);
                           s.node.scaleY(s.scaleY * sy);
                         }
-                        setMultiTransformHud(
-                          `${((snapData.w0 * Math.abs(sx)) / PX_PER_MM).toFixed(1)} × ${((snapData.h0 * Math.abs(sy)) / PX_PER_MM).toFixed(1)} mm`,
+                        updateCursorHudFromStage(
+                          curCxMm - curW / 2,
+                          curCyMm - curH / 2,
+                          curCxMm + curW / 2,
+                          curCyMm + curH / 2,
                         );
                       }
                       fillBackdropLayerRef.current?.batchDraw();
                       n.getLayer()?.batchDraw();
                     }}
                     onTransformEnd={(e) => {
+                      hudInteractionActiveRef.current = false;
+                      setDimLinesVisible(true);
+                      hideCursorHud();
                       const node = e.target;
                       const rotDeg = node.rotation();
                       const sx = node.scaleX();
@@ -5326,7 +6140,6 @@ export function CanvasWorkspace() {
                       node.scaleY(1);
                       node.rotation(0);
                       node.position({ x: proxyCx, y: proxyCy });
-                      setMultiTransformHud(null);
                       if (Math.abs(rotDeg) > 1e-3) {
                         rotateSelected(roundMm(konvaDegToMachineDeg(rotDeg)));
                       } else {
@@ -5362,6 +6175,8 @@ export function CanvasWorkspace() {
                       if (firstId) handleShapeContextMenu(firstId, e);
                     }}
                     onDragStart={() => {
+                      hudInteractionActiveRef.current = true;
+                      setDimLinesVisible(false);
                       beginMultiLiveTransform(proxyCx, proxyCy, proxyW, proxyH);
                     }}
                     onDragMove={(e) => {
@@ -5376,13 +6191,20 @@ export function CanvasWorkspace() {
                       multiProxyRef.current?.position({ x: proxyCx + dxPx, y: proxyCy + dyPx });
                       const dxMm = dxPx / PX_PER_MM;
                       const dyMm = -dyPx / PX_PER_MM;
-                      setMultiTransformHud(
-                        `${e.evt.altKey ? "Kopyala · " : ""}ΔX ${dxMm >= 0 ? "+" : ""}${dxMm.toFixed(1)} · ΔY ${dyMm >= 0 ? "+" : ""}${dyMm.toFixed(1)} mm`,
+                      updateCursorHudFromStage(
+                        multiSelectionBounds.minX + dxMm,
+                        multiSelectionBounds.minY + dyMm,
+                        multiSelectionBounds.maxX + dxMm,
+                        multiSelectionBounds.maxY + dyMm,
+                        e.evt.altKey ? "Kopyala" : undefined,
                       );
                       fillBackdropLayerRef.current?.batchDraw();
                       e.target.getLayer()?.batchDraw();
                     }}
                     onDragEnd={(e) => {
+                      hudInteractionActiveRef.current = false;
+                      setDimLinesVisible(true);
+                      hideCursorHud();
                       const dxPx = e.target.x() - proxyCx;
                       const dyPx = e.target.y() - proxyCy;
                       const dxMm = dxPx / PX_PER_MM;
@@ -5390,7 +6212,6 @@ export function CanvasWorkspace() {
                       e.target.position({ x: proxyCx, y: proxyCy });
                       multiProxyRef.current?.position({ x: proxyCx, y: proxyCy });
                       endMultiLiveTransform();
-                      setMultiTransformHud(null);
                       if (e.evt.altKey) {
                         duplicateAndTranslateSelected(dxMm, dyMm);
                       } else {
@@ -5426,31 +6247,38 @@ export function CanvasWorkspace() {
               );
             })()}
 
-            <Transformer
-              ref={transformerRef}
-              rotateEnabled
-              rotationSnaps={
-                shiftDown
-                  ? [
-                      0, 15, 30, 45, 60, 75, 90, 105, 120, 135, 150, 165, 180,
-                      -15, -30, -45, -60, -75, -90, -105, -120, -135, -150, -165,
-                    ]
-                  : undefined
-              }
-              rotationSnapTolerance={7}
-              borderStroke={effectiveAccent}
-              anchorStroke={effectiveAccent}
-              anchorFill={preset.colors.panel}
-              anchorSize={8}
-              keepRatio={selectedShapeIds.length > 1 || selectedShape?.type === "image"}
-              boundBoxFunc={(oldBox, newBox) =>
-                newBox.width < 2 || newBox.height < 2 ? oldBox : newBox
-              }
-            />
+            {!materialPreviewMode && (
+              <Transformer
+                ref={transformerRef}
+                rotateEnabled
+                rotationSnaps={
+                  shiftDown
+                    ? [
+                        0, 15, 30, 45, 60, 75, 90, 105, 120, 135, 150, 165, 180,
+                        -15, -30, -45, -60, -75, -90, -105, -120, -135, -150, -165,
+                      ]
+                    : undefined
+                }
+                rotationSnapTolerance={7}
+                borderStroke={effectiveAccent}
+                anchorStroke={effectiveAccent}
+                anchorFill={preset.colors.panel}
+                anchorSize={8}
+                keepRatio={selectedShapeIds.length > 1 || selectedShape?.type === "image"}
+                boundBoxFunc={(oldBox, newBox) =>
+                  newBox.width < 2 || newBox.height < 2 ? oldBox : newBox
+                }
+              />
+            )}
           </Layer>
 
           {/* LightBurn Seçim Konturu (Marching Ants: tekil '- - -', gruplu '— · — ·') */}
-          <Layer ref={selectionAntsLayerRef} listening={false} hitGraphEnabled={false}>
+          <Layer
+            ref={selectionAntsLayerRef}
+            listening={false}
+            hitGraphEnabled={false}
+            visible={!materialPreviewMode}
+          >
             <Shape
               listening={false}
               perfectDrawEnabled={false}
@@ -5685,6 +6513,155 @@ export function CanvasWorkspace() {
           )}
         </Stage>
 
+        {/* Seçili nesne ölçü çizgileri (W / H) */}
+        {!materialPreviewMode &&
+          activeTool === "select" &&
+          rulerSelectionBounds &&
+          (() => {
+            const leftPx = worldMmToViewportX(rulerSelectionBounds.minX, stagePos.x, scale);
+            const rightPx = worldMmToViewportX(rulerSelectionBounds.maxX, stagePos.x, scale);
+            const topPx = worldMmToViewportY(
+              rulerSelectionBounds.maxY,
+              stagePos.y,
+              scale,
+              workHeightMm,
+            );
+            const bottomPx = worldMmToViewportY(
+              rulerSelectionBounds.minY,
+              stagePos.y,
+              scale,
+              workHeightMm,
+            );
+            const wMm = Math.max(0, rulerSelectionBounds.maxX - rulerSelectionBounds.minX);
+            const hMm = Math.max(0, rulerSelectionBounds.maxY - rulerSelectionBounds.minY);
+            const offset = 16;
+            const tick = 4;
+            const extGap = 4;
+            const extOver = 4;
+            const wLineY = bottomPx + offset;
+            const hLineX = leftPx - offset;
+            const showW =
+              rightPx >= -40 &&
+              leftPx <= size.width + 40 &&
+              wLineY >= -40 &&
+              wLineY <= size.height + 40;
+            const showH =
+              bottomPx >= -40 &&
+              topPx <= size.height + 40 &&
+              hLineX >= -40 &&
+              hLineX <= size.width + 40;
+            if (!showW && !showH) return null;
+            return (
+              <div
+                ref={dimLinesOverlayRef}
+                className="pointer-events-none absolute inset-0 z-20 overflow-hidden"
+                style={{ opacity: 1 }}
+              >
+                <svg className="absolute inset-0 w-full h-full overflow-visible">
+                  {showW && (
+                    <g stroke={effectiveAccent} strokeWidth={1.25} fill="none">
+                      <line
+                        x1={leftPx}
+                        y1={bottomPx + extGap}
+                        x2={leftPx}
+                        y2={wLineY + extOver}
+                        strokeOpacity={0.45}
+                      />
+                      <line
+                        x1={rightPx}
+                        y1={bottomPx + extGap}
+                        x2={rightPx}
+                        y2={wLineY + extOver}
+                        strokeOpacity={0.45}
+                      />
+                      <line x1={leftPx} y1={wLineY} x2={rightPx} y2={wLineY} />
+                      <line x1={leftPx} y1={wLineY - tick} x2={leftPx} y2={wLineY + tick} />
+                      <line x1={rightPx} y1={wLineY - tick} x2={rightPx} y2={wLineY + tick} />
+                    </g>
+                  )}
+                  {showH && (
+                    <g stroke={effectiveAccent} strokeWidth={1.25} fill="none">
+                      <line
+                        x1={leftPx - extGap}
+                        y1={topPx}
+                        x2={hLineX - extOver}
+                        y2={topPx}
+                        strokeOpacity={0.45}
+                      />
+                      <line
+                        x1={leftPx - extGap}
+                        y1={bottomPx}
+                        x2={hLineX - extOver}
+                        y2={bottomPx}
+                        strokeOpacity={0.45}
+                      />
+                      <line x1={hLineX} y1={topPx} x2={hLineX} y2={bottomPx} />
+                      <line x1={hLineX - tick} y1={topPx} x2={hLineX + tick} y2={topPx} />
+                      <line x1={hLineX - tick} y1={bottomPx} x2={hLineX + tick} y2={bottomPx} />
+                    </g>
+                  )}
+                </svg>
+                {showW && (
+                  <div
+                    className="absolute px-1.5 py-0.5 rounded bg-panel/95 border border-border text-[10px] font-mono tabular-nums text-text shadow-sm whitespace-nowrap leading-none"
+                    style={{
+                      left: (leftPx + rightPx) / 2,
+                      top: wLineY + 5,
+                      transform: "translateX(-50%)",
+                    }}
+                  >
+                    <span className="text-accent font-semibold mr-1">W</span>
+                    {wMm.toFixed(2)} mm
+                  </div>
+                )}
+                {showH && (
+                  <div
+                    className="absolute px-1.5 py-0.5 rounded bg-panel/95 border border-border text-[10px] font-mono tabular-nums text-text shadow-sm whitespace-nowrap leading-none"
+                    style={{
+                      left: hLineX - 6,
+                      top: (topPx + bottomPx) / 2,
+                      transform: "translate(-100%, -50%)",
+                    }}
+                  >
+                    <span className="text-accent font-semibold mr-1">H</span>
+                    {hMm.toFixed(2)} mm
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
+        {/* İmleç / sürükleme / boyutlandırma koordinat ve boyut kartı (60 FPS DOM ref) */}
+        <div
+          ref={hudCardRef}
+          className="pointer-events-none absolute top-0 left-0 z-30 rounded-md bg-panel/95 border border-border shadow-lg px-2 py-1 text-[10px] font-mono tabular-nums text-text whitespace-nowrap will-change-transform"
+          style={{ opacity: 0, transform: "translate3d(-9999px, -9999px, 0)" }}
+        >
+          <div className="grid grid-cols-2 gap-x-2.5 gap-y-0.5 items-center leading-tight">
+            <div>
+              <span className="text-accent font-semibold mr-1">X</span>
+              <span ref={hudXRef}>0.0 mm</span>
+            </div>
+            <div>
+              <span className="text-accent font-semibold mr-1">Y</span>
+              <span ref={hudYRef}>0.0 mm</span>
+            </div>
+            <div>
+              <span className="text-muted font-semibold mr-1">W</span>
+              <span ref={hudWRef}>0.0 mm</span>
+            </div>
+            <div>
+              <span className="text-muted font-semibold mr-1">H</span>
+              <span ref={hudHRef}>0.0 mm</span>
+            </div>
+          </div>
+          <div
+            ref={hudExtraRef}
+            className="mt-0.5 pt-0.5 border-t border-border/60 text-accent font-semibold text-center leading-tight"
+            style={{ display: "none" }}
+          />
+        </div>
+
         {/* Cetvelden sürüklenerek oluşturulan kılavuz önizlemesi */}
         {draggingNewGuide && !draggingNewGuide.overRuler && (
           <div className="pointer-events-none absolute inset-0 z-30 overflow-hidden">
@@ -5840,12 +6817,145 @@ export function CanvasWorkspace() {
               </button>
             )}
           </div>
-        ) : (
-          multiTransformHud && (
-            <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-20 px-3 py-1 rounded-full bg-panel/95 border border-accent text-xs font-mono text-text shadow-md">
-              {multiTransformHud}
-            </div>
-          )
+        ) : null}
+
+        {materialPreviewMode && (
+          <div className="absolute top-3 left-1/2 -translate-x-1/2 z-30 px-2.5 py-1 rounded-full bg-panel/95 border border-accent/60 text-[11px] text-text shadow-lg flex items-center gap-2">
+            <span
+              className="w-3 h-3 rounded-sm border border-border shrink-0"
+              style={{ backgroundColor: workspaceMaterial.colorHex }}
+            />
+            <span className="font-semibold whitespace-nowrap">
+              {workspaceMaterial.name} · {Math.round(matBounds.width)}×{Math.round(matBounds.height)} mm
+            </span>
+            {proofCutInfo.hasCutBoundary && (
+              <div className="flex items-center p-0.5 rounded-full border border-border bg-bg">
+                <button
+                  type="button"
+                  onClick={() => setProofTrimWaste(true)}
+                  className={`h-5 px-2 rounded-full text-[10px] font-medium transition-colors ${
+                    proofTrimWaste
+                      ? "bg-accent text-white"
+                      : "text-muted hover:text-text"
+                  }`}
+                >
+                  Kesilmiş
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setProofTrimWaste(false)}
+                  className={`h-5 px-2 rounded-full text-[10px] font-medium transition-colors ${
+                    !proofTrimWaste
+                      ? "bg-accent text-white"
+                      : "text-muted hover:text-text"
+                  }`}
+                >
+                  Tam Sayfa
+                </button>
+              </div>
+            )}
+            {machineSettings.vinyl?.mirrorHorizontal && (
+              <button
+                type="button"
+                onClick={() => setMaterialPreviewFlipH(!materialPreviewFlipH)}
+                className={`h-6 px-2 rounded-full border text-[10px] font-medium flex items-center gap-1 ${
+                  materialPreviewFlipH
+                    ? "border-accent bg-accent/15 text-accent"
+                    : "border-border bg-bg text-muted hover:text-text"
+                }`}
+              >
+                <FlipHorizontal2 className="w-3 h-3" />
+                <span>{materialPreviewFlipH ? "Ütülenmiş (Düz)" : "Kesim (Ayna)"}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                void (async () => {
+                  const stage = stageRef.current;
+                  if (!stage) return;
+                  const path = await save({
+                    title: "Malzeme Önizleme PNG Kaydet",
+                    defaultPath: "cutcore-onizleme.png",
+                    filters: [{ name: "PNG Görsel", extensions: ["png"] }],
+                  });
+                  if (!path) return;
+                  let exportBounds: MaterialBoundsMm = clampedMatBounds ?? {
+                    minX: 0,
+                    minY: 0,
+                    maxX: workWidthMm,
+                    maxY: workHeightMm,
+                    width: workWidthMm,
+                    height: workHeightMm,
+                  };
+                  if (useCutoutMask && clampedMatBounds) {
+                    const selB = getSelectionBounds(proofCutInfo.outerShapes);
+                    if (selB) {
+                      const padMm = 6;
+                      const padded: MaterialBoundsMm = {
+                        minX: selB.minX - padMm,
+                        minY: selB.minY - padMm,
+                        maxX: selB.maxX + padMm,
+                        maxY: selB.maxY + padMm,
+                        width: selB.maxX - selB.minX + padMm * 2,
+                        height: selB.maxY - selB.minY + padMm * 2,
+                      };
+                      const tight = intersectBoundsMm(padded, clampedMatBounds);
+                      if (tight) exportBounds = tight;
+                    }
+                  }
+                  const targetX = mmToCanvasX(exportBounds.minX);
+                  const targetY = mmToCanvasY(exportBounds.maxY, workHeightMm);
+                  const targetW = exportBounds.width * PX_PER_MM;
+                  const targetH = exportBounds.height * PX_PER_MM;
+                  const prevPos = stage.position();
+                  const prevScaleX = stage.scaleX();
+                  const prevScaleY = stage.scaleY();
+                  try {
+                    const fitScale = Math.min(
+                      Math.max(0.1, (size.width - 24) / Math.max(1, targetW)),
+                      Math.max(0.1, (size.height - 24) / Math.max(1, targetH)),
+                    );
+                    const cropX = (size.width - targetW * fitScale) / 2;
+                    const cropY = (size.height - targetH * fitScale) / 2;
+                    stage.position({
+                      x: cropX - targetX * fitScale,
+                      y: cropY - targetY * fitScale,
+                    });
+                    stage.scale({ x: fitScale, y: fitScale });
+                    stage.batchDraw();
+                    const dataUrl = stage.toDataURL({
+                      x: cropX,
+                      y: cropY,
+                      width: targetW * fitScale,
+                      height: targetH * fitScale,
+                      pixelRatio: 2,
+                      mimeType: "image/png",
+                    });
+                    await tauriApi.saveBase64PngFile(path, dataUrl);
+                    pushToast("success", "Malzeme önizlemesi PNG olarak kaydedildi.");
+                  } catch (err) {
+                    pushToast("error", `Önizleme PNG hatası: ${errorToText(err)}`);
+                  } finally {
+                    stage.position(prevPos);
+                    stage.scale({ x: prevScaleX, y: prevScaleY });
+                    stage.batchDraw();
+                  }
+                })();
+              }}
+              className="h-6 px-2 rounded-full border border-border bg-bg hover:border-accent text-[10px] text-text flex items-center gap-1"
+            >
+              <Download className="w-3 h-3" />
+              <span>PNG Kaydet</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setMaterialPreviewMode(false)}
+              className="h-6 px-2 rounded-full bg-accent text-white text-[10px] font-semibold"
+            >
+              Tasarım (Esc)
+            </button>
+          </div>
         )}
 
         <div className="absolute top-3 right-3 flex items-center gap-1.5">
@@ -5860,12 +6970,15 @@ export function CanvasWorkspace() {
                 { id: "filled_solid", label: "Opak" },
               ] as const
             ).map((opt) => {
-              const active = renderMode === opt.id;
+              const active = !materialPreviewMode && renderMode === opt.id;
               return (
                 <button
                   key={opt.id}
                   type="button"
-                  onClick={() => setAppSettings({ canvasRenderMode: opt.id })}
+                  onClick={() => {
+                    if (materialPreviewMode) setMaterialPreviewMode(false);
+                    setAppSettings({ canvasRenderMode: opt.id });
+                  }}
                   className={`h-7 px-2 rounded text-[11px] transition-colors ${
                     active
                       ? "bg-accent text-white font-medium"
@@ -5876,6 +6989,19 @@ export function CanvasWorkspace() {
                 </button>
               );
             })}
+            <button
+              type="button"
+              onClick={() => setMaterialPreviewMode(!materialPreviewMode)}
+              title="Malzeme üzerinde canlı önizleme (Proof)"
+              className={`h-7 px-2 rounded text-[11px] flex items-center gap-1 transition-colors ${
+                materialPreviewMode
+                  ? "bg-emerald-600 text-white font-medium"
+                  : "text-muted hover:text-text hover:bg-surface"
+              }`}
+            >
+              <Eye className="w-3 h-3" />
+              <span>Önizleme</span>
+            </button>
           </div>
           <button
             type="button"
@@ -6471,8 +7597,63 @@ export function CanvasWorkspace() {
                         setEraseColorShapeId(ctxShape.id);
                       }}
                     >
-                      <span>Arka Plan Rengi Sil (Sihirli Değnek)...</span>
+                      <span>Arka Plan Temizle (AI / Fırça / Değnek)...</span>
                     </button>
+                    {selectedShapeIds.length >= 2 &&
+                      shapes.some(
+                        (sh) => selectedShapeIds.includes(sh.id) && sh.type !== "image",
+                      ) && (
+                        <button
+                          type="button"
+                          className={menuBtn}
+                          onClick={() => {
+                            closeMenu();
+                            const vecs = shapes.filter(
+                              (sh) => selectedShapeIds.includes(sh.id) && sh.type !== "image",
+                            );
+                            const maskPaths: VectorSubpath[] = [];
+                            for (const v of vecs) maskPaths.push(...shapeToWorldPolylines(v));
+                            void tauriApi
+                              .maskImageRgba({
+                                id: ctxShape.id,
+                                sourcePath: ctxShape.filePath || undefined,
+                                fallbackDataUrl:
+                                  ctxShape.originalPreviewDataUrl || ctxShape.previewDataUrl,
+                                imgX: ctxShape.x,
+                                imgY: ctxShape.y,
+                                imgW: ctxShape.width,
+                                imgH: ctxShape.height,
+                                imgRotation: ctxShape.rotation,
+                                crop: ctxShape.crop,
+                                maskPaths,
+                                trimToMask: true,
+                              })
+                              .then((res) => {
+                                updateShape(ctxShape.id, {
+                                  filePath: res.savedPath,
+                                  originalPreviewDataUrl: res.previewDataUrl,
+                                  previewDataUrl: res.previewDataUrl,
+                                  naturalWidth: res.width,
+                                  naturalHeight: res.height,
+                                  x: res.xMm,
+                                  y: res.yMm,
+                                  width: res.widthMm,
+                                  height: res.heightMm,
+                                  crop: undefined,
+                                });
+                                pushToast(
+                                  "success",
+                                  "Görsel seçili vektör şekle kırpıldı (Kesim çizgisi korundu).",
+                                );
+                              })
+                              .catch((err) =>
+                                pushToast("error", `Maskeleme hatası: ${errorToText(err)}`),
+                              );
+                          }}
+                        >
+                          <span>Seçili Vektörle Kırp (Maske)</span>
+                        </button>
+                      )}
                     <button
                       type="button"
                       className={menuBtn}

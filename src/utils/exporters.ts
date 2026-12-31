@@ -1,4 +1,5 @@
 import type { CanvasShape, LayerConfig } from "../types";
+import { sanitizeWorkspaceMaterial, type WorkspaceMaterial } from "./workspaceMaterial";
 import { shapeToWorldPolylines } from "./cadGeometry";
 import { bezierNodesToSvgD } from "./bezierNodes";
 
@@ -9,6 +10,7 @@ export interface ProjectFileV1 {
   workHeightMm: number;
   layers: LayerConfig[];
   shapes: CanvasShape[];
+  workspaceMaterial?: WorkspaceMaterial;
 }
 
 export function escapeXmlAttr(raw: string): string {
@@ -61,6 +63,7 @@ export function serializeProject(
   layers: LayerConfig[],
   workWidthMm: number,
   workHeightMm: number,
+  workspaceMaterial?: WorkspaceMaterial,
 ): string {
   const payload: ProjectFileV1 = {
     format: "lightcore-project",
@@ -69,6 +72,7 @@ export function serializeProject(
     workHeightMm,
     layers,
     shapes,
+    ...(workspaceMaterial ? { workspaceMaterial } : {}),
   };
   return JSON.stringify(payload, null, 2);
 }
@@ -85,6 +89,9 @@ export function parseProject(json: string): ProjectFileV1 {
     workHeightMm: typeof parsed.workHeightMm === "number" && parsed.workHeightMm > 0 ? parsed.workHeightMm : 300,
     layers: parsed.layers,
     shapes: parsed.shapes,
+    ...(parsed.workspaceMaterial
+      ? { workspaceMaterial: sanitizeWorkspaceMaterial(parsed.workspaceMaterial) }
+      : {}),
   };
 }
 

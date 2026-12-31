@@ -83,7 +83,10 @@ use image_proc::{
     apply_mask_to_cached_image as img_apply_mask,
     compute_auto_trim_crop as img_auto_trim_crop,
     erase_image_color_to_file as img_erase_color_to_file,
-    process_image_for_laser as proc_image_for_laser, EraseColorOp, EraseColorResult, ImageCache,
+    mask_image_rgba_to_file as img_mask_rgba_to_file,
+    process_image_for_laser as proc_image_for_laser,
+    save_edited_image_png_to_file as img_save_edited_png,
+    EditedImageResult, EraseColorOp, EraseColorResult, ImageCache, MaskedImageResult,
     ProcessedImageResult,
 };
 use importers::dxf_importer::import_dxf_file;
@@ -172,6 +175,24 @@ async fn save_text_file(path: String, content: String) -> Result<(), String> {
     })
     .await
     .map_err(|e| format!("Dosya kaydetme görevi başarısız: {e}"))?
+}
+
+#[tauri::command]
+async fn save_base64_png_file(path: String, png_data_url: String) -> Result<(), String> {
+    use base64::Engine as _;
+    tokio::task::spawn_blocking(move || {
+        let trimmed = png_data_url.trim();
+        let b64 = match trimmed.split_once(";base64,") {
+            Some((_, rest)) => rest,
+            None => trimmed,
+        };
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64.trim())
+            .map_err(|e| format!("PNG base64 çözümlenemedi: {e}"))?;
+        std::fs::write(&path, bytes).map_err(|e| format!("PNG kaydedilemedi ({path}): {e}"))
+    })
+    .await
+    .map_err(|e| format!("PNG yazma görevi başarısız: {e}"))?
 }
 
 #[tauri::command]
@@ -415,6 +436,81 @@ async fn erase_image_color_save(
     tokio::task::spawn_blocking(move || img_erase_color_to_file(&source_path, &out_path, &ops))
         .await
         .map_err(|e| format!("Renk silme görevi başarısız: {e}"))?
+}
+
+#[tauri::command]
+async fn save_edited_image_png(
+    app: tauri::AppHandle,
+    shape_id: String,
+    png_data_url: String,
+) -> Result<EditedImageResult, String> {
+    let cache_dir = app
+        .path()
+        .app_cache_dir()
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join("cutcore_erased");
+    let safe_id: String = shape_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let out_path = cache_dir.join(format!("{safe_id}_{ts}.png"));
+    tokio::task::spawn_blocking(move || img_save_edited_png(&png_data_url, &out_path))
+        .await
+        .map_err(|e| format!("Görsel kaydetme görevi başarısız: {e}"))?
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn mask_image_rgba(
+    app: tauri::AppHandle,
+    id: String,
+    source_path: Option<String>,
+    fallback_data_url: Option<String>,
+    img_x: f64,
+    img_y: f64,
+    img_w: f64,
+    img_h: f64,
+    img_rotation: f64,
+    crop: Option<ImageCropRect>,
+    mask_paths: Vec<VectorSubpath>,
+    trim_to_mask: Option<bool>,
+) -> Result<MaskedImageResult, String> {
+    let cache_dir = app
+        .path()
+        .app_cache_dir()
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join("cutcore_masked");
+    let safe_id: String = id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let out_path = cache_dir.join(format!("{safe_id}_{ts}.png"));
+    let trim = trim_to_mask.unwrap_or(true);
+    tokio::task::spawn_blocking(move || {
+        img_mask_rgba_to_file(
+            source_path.as_deref(),
+            fallback_data_url.as_deref(),
+            &out_path,
+            img_x,
+            img_y,
+            img_w,
+            img_h,
+            img_rotation,
+            crop,
+            &mask_paths,
+            trim,
+        )
+    })
+    .await
+    .map_err(|e| format!("Görsel maskeleme görevi başarısız: {e}"))?
 }
 
 #[tauri::command]
@@ -1238,6 +1334,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             import_vector_file,
             save_text_file,
+            save_base64_png_file,
             read_text_file,
             save_lcore_project,
             load_lcore_project,
@@ -1245,6 +1342,8 @@ pub fn run() {
             read_image_data_url,
             compute_image_auto_trim_crop,
             erase_image_color_save,
+            save_edited_image_png,
+            mask_image_rgba,
             process_image_for_laser,
             evict_cached_image,
             apply_mask_to_image,

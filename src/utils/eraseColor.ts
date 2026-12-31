@@ -164,3 +164,94 @@ export function applyEraseColorOpsToBuffer(
 
   return totalErased;
 }
+
+/**
+ * Alpha kanalı üzerinde (Silgi veya Geri Getir) yumuşak/sert fırça darbesi uygular.
+ * `x0, y0 -> x1, y1` arasını otomatik örnekleyerek kesintisiz çizgi üretir.
+ * Dönen değer güncellenen dirty rect bilgisidir (`null` = değişiklik yok).
+ */
+export function applyBrushStrokeToAlpha(
+  alpha: Uint8ClampedArray,
+  origAlpha: Uint8ClampedArray,
+  width: number,
+  height: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  radiusPx: number,
+  hardness: number,
+  mode: "erase" | "restore",
+): { changed: number; minX: number; minY: number; maxX: number; maxY: number } | null {
+  if (width <= 0 || height <= 0 || radiusPx <= 0) return null;
+  const r = Math.max(1, radiusPx);
+  const rSq = r * r;
+  const h = Math.max(0, Math.min(1, hardness));
+  const softSpan = Math.max(1e-4, 1 - h);
+
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  const dist = Math.hypot(dx, dy);
+  const step = Math.max(1, r * 0.25);
+  const steps = Math.max(1, Math.ceil(dist / step));
+
+  let changed = 0;
+  let dirtyMinX = width;
+  let dirtyMinY = height;
+  let dirtyMaxX = -1;
+  let dirtyMaxY = -1;
+
+  for (let s = 0; s <= steps; s++) {
+    const u = s / steps;
+    const cx = x0 + dx * u;
+    const cy = y0 + dy * u;
+    const minX = Math.max(0, Math.floor(cx - r));
+    const maxX = Math.min(width - 1, Math.ceil(cx + r));
+    const minY = Math.max(0, Math.floor(cy - r));
+    const maxY = Math.min(height - 1, Math.ceil(cy + r));
+
+    for (let y = minY; y <= maxY; y++) {
+      const oy = y - cy;
+      const oySq = oy * oy;
+      const rowOff = y * width;
+      for (let x = minX; x <= maxX; x++) {
+        const ox = x - cx;
+        const dSq = ox * ox + oySq;
+        if (dSq > rSq) continue;
+
+        const d = Math.sqrt(dSq);
+        const t = d / r;
+        const strength = t <= h ? 1 : Math.max(0, Math.min(1, 1 - (t - h) / softSpan));
+        if (strength <= 0) continue;
+
+        const p = rowOff + x;
+        const cur = alpha[p];
+        let next = cur;
+        if (mode === "erase") {
+          const target = Math.round(255 * (1 - strength));
+          if (target < cur) {
+            next = strength >= 0.999 ? 0 : Math.min(cur, target);
+          }
+        } else {
+          const origA = origAlpha[p];
+          if (origA > cur) {
+            const target = Math.round(cur + (origA - cur) * strength);
+            next = Math.min(origA, Math.max(cur, strength >= 0.999 ? origA : target));
+          }
+        }
+
+        if (next !== cur) {
+          alpha[p] = next;
+          changed += 1;
+          if (x < dirtyMinX) dirtyMinX = x;
+          if (x > dirtyMaxX) dirtyMaxX = x;
+          if (y < dirtyMinY) dirtyMinY = y;
+          if (y > dirtyMaxY) dirtyMaxY = y;
+        }
+      }
+    }
+  }
+
+  if (changed === 0) return null;
+  return { changed, minX: dirtyMinX, minY: dirtyMinY, maxX: dirtyMaxX, maxY: dirtyMaxY };
+}

@@ -369,7 +369,13 @@ export async function openProjectPath(filePath: string): Promise<boolean> {
         }
       }),
     );
-    s.loadProjectState(remappedShapes, proj.layers, proj.workWidthMm, proj.workHeightMm);
+    s.loadProjectState(
+      remappedShapes,
+      proj.layers,
+      proj.workWidthMm,
+      proj.workHeightMm,
+      proj.workspaceMaterial,
+    );
     const baseName = filePath.split(/[/\\]/).pop() ?? filePath;
     s.addRecentProject({ path: filePath, name: baseName, savedAt: Date.now() });
     s.pushToast(
@@ -497,7 +503,13 @@ export async function handleSaveProject(): Promise<void> {
       filters: [{ name: "CutCore Proje", extensions: ["ccore", "lcore"] }],
     });
     if (!path) return;
-    const content = serializeProject(s.shapes, s.layers, s.workWidthMm, s.workHeightMm);
+    const content = serializeProject(
+      s.shapes,
+      s.layers,
+      s.workWidthMm,
+      s.workHeightMm,
+      s.workspaceMaterial,
+    );
     const imageAssets = s.shapes
       .filter((sh): sh is ImageShape => sh.type === "image" && Boolean(sh.filePath))
       .map((sh) => ({ id: sh.id, filePath: sh.filePath }));

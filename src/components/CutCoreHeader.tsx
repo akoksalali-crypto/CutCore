@@ -209,7 +209,7 @@ export function CutCoreHeader() {
           },
         },
         {
-          label: "Arka Plan Rengi Sil (Sihirli Değnek)...",
+          label: "Arka Plan Temizle (AI / Fırça / Sihirli Değnek)...",
           disabled: !hasSelectedImage,
           onSelect: () => {
             if (selectedImages[0]) setEraseColorShapeId(selectedImages[0].id);

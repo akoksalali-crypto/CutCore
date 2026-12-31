@@ -58,16 +58,13 @@ fn default_mark_thick() -> f64 {
     0.6
 }
 fn default_bleed() -> f64 {
-    1.5
+    0.5
 }
 fn default_mark_style() -> String {
     "silhouette_3".to_string()
 }
 fn default_placement() -> String {
     "center".to_string()
-}
-fn default_true() -> bool {
-    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,7 +96,7 @@ pub struct PrintSheetRequest {
     pub shape_offsets: HashMap<String, [f64; 2]>,
     #[serde(default)]
     pub hide_cut_lines_on_print: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub pixel_bleed_enabled: bool,
     pub shapes: Vec<CanvasShape>,
     pub layers: Vec<LayerConfig>,
@@ -208,59 +205,128 @@ fn rect_overlaps(a: [f64; 4], b: [f64; 4]) -> bool {
         && a[1] + a[3] > b[1] + 0.05
 }
 
-/// Şeffaf PNG'lerde kenar piksellerini dışa doğru `radius_px` kadar genişletir (Print Bleed).
-/// Tamamen kesim dışına taşsa bile sticker çevresinde beyaz kenar kalmasını engeller.
+/// Şeffaf PNG'lerde kenar piksellerini dairesel (Öklid uzaklığı + 8SSEDT) olarak
+/// en yakın opak piksel rengiyle `radius_px` kadar dışa genişletir (Print Bleed).
+/// Kare 3×3 artefaktlarını ve yakın harfler arası bloklaşmayı önler; kenar
+/// anti-aliasing piksellerini Porter-Duff source-over ile korur.
 fn apply_pixel_bleed(src: &RgbaImage, radius_px: u32) -> RgbaImage {
     let r = radius_px.min(24) as i32;
     if r <= 0 {
         return src.clone();
     }
-    let w = src.width();
-    let h = src.height();
-    let mut cur = src.clone();
+    let w = src.width() as usize;
+    let h = src.height() as usize;
+    if w == 0 || h == 0 {
+        return src.clone();
+    }
     let has_alpha = src.pixels().any(|p| p[3] < 200);
     if !has_alpha {
-        return cur;
+        return src.clone();
     }
 
-    for _ in 0..r {
-        let prev = cur.clone();
-        for y in 0..h {
-            for x in 0..w {
-                let p = *prev.get_pixel(x, y);
-                if p[3] >= 200 {
-                    continue;
-                }
-                let mut sum_r = 0_u32;
-                let mut sum_g = 0_u32;
-                let mut sum_b = 0_u32;
-                let mut cnt = 0_u32;
-                let y0 = y.saturating_sub(1);
-                let y1 = (y + 1).min(h - 1);
-                let x0 = x.saturating_sub(1);
-                let x1 = (x + 1).min(w - 1);
-                for yy in y0..=y1 {
-                    for xx in x0..=x1 {
-                        let np = *prev.get_pixel(xx, yy);
-                        if np[3] >= 200 {
-                            sum_r += np[0] as u32;
-                            sum_g += np[1] as u32;
-                            sum_b += np[2] as u32;
-                            cnt += 1;
-                        }
-                    }
-                }
-                if let (Some(r), Some(g), Some(b)) = (
-                    sum_r.checked_div(cnt),
-                    sum_g.checked_div(cnt),
-                    sum_b.checked_div(cnt),
-                ) {
-                    cur.put_pixel(x, y, Rgba([r as u8, g as u8, b as u8, 255]));
+    let inf = (w.max(h) as i32) + r + 8;
+    let total = w * h;
+    let mut grid: Vec<(i32, i32)> = Vec::with_capacity(total);
+    for p in src.pixels() {
+        if p[3] >= 200 {
+            grid.push((0, 0));
+        } else {
+            grid.push((inf, inf));
+        }
+    }
+
+    let dist_sq = |dx: i32, dy: i32| -> i64 { (dx as i64) * (dx as i64) + (dy as i64) * (dy as i64) };
+    let compare = |cur: &mut (i32, i32), grid: &[(i32, i32)], nx: i32, ny: i32, ox: i32, oy: i32| {
+        if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
+            return;
+        }
+        let np = grid[(ny as usize) * w + (nx as usize)];
+        let cand = (np.0 + ox, np.1 + oy);
+        if dist_sq(cand.0, cand.1) < dist_sq(cur.0, cur.1) {
+            *cur = cand;
+        }
+    };
+
+    // 8SSEDT ileri geçiş
+    for y in 0..h {
+        let yi = y as i32;
+        for x in 0..w {
+            let xi = x as i32;
+            let idx = y * w + x;
+            let mut cur = grid[idx];
+            if cur == (0, 0) {
+                continue;
+            }
+            compare(&mut cur, &grid, xi - 1, yi, -1, 0);
+            compare(&mut cur, &grid, xi - 1, yi - 1, -1, -1);
+            compare(&mut cur, &grid, xi, yi - 1, 0, -1);
+            compare(&mut cur, &grid, xi + 1, yi - 1, 1, -1);
+            grid[idx] = cur;
+        }
+    }
+
+    // 8SSEDT geri geçiş
+    for y in (0..h).rev() {
+        let yi = y as i32;
+        for x in (0..w).rev() {
+            let xi = x as i32;
+            let idx = y * w + x;
+            let mut cur = grid[idx];
+            if cur == (0, 0) {
+                continue;
+            }
+            compare(&mut cur, &grid, xi + 1, yi, 1, 0);
+            compare(&mut cur, &grid, xi + 1, yi + 1, 1, 1);
+            compare(&mut cur, &grid, xi, yi + 1, 0, 1);
+            compare(&mut cur, &grid, xi - 1, yi + 1, -1, 1);
+            grid[idx] = cur;
+        }
+    }
+
+    let r_f = r as f64;
+    let mut out = src.clone();
+    for y in 0..h {
+        for x in 0..w {
+            let p = *src.get_pixel(x as u32, y as u32);
+            if p[3] >= 200 {
+                continue;
+            }
+            let (dx, dy) = grid[y * w + x];
+            if dx.abs() >= inf / 2 || dy.abs() >= inf / 2 {
+                continue;
+            }
+            let dist = (dist_sq(dx, dy) as f64).sqrt();
+            if dist <= r_f + 0.5 {
+                let nx = (x as i32 + dx).clamp(0, w as i32 - 1) as u32;
+                let ny = (y as i32 + dy).clamp(0, h as i32 - 1) as u32;
+                let np = *src.get_pixel(nx, ny);
+                let bleed_a = if dist <= r_f - 0.5 {
+                    1.0
+                } else {
+                    (r_f + 0.5 - dist).clamp(0.0, 1.0)
+                };
+                let sa = p[3] as f64 / 255.0;
+                let out_a = sa + bleed_a * (1.0 - sa);
+                if out_a > 1e-6 {
+                    let blend = |sc: u8, bc: u8| -> u8 {
+                        let v = (sc as f64 * sa + bc as f64 * bleed_a * (1.0 - sa)) / out_a;
+                        v.round().clamp(0.0, 255.0) as u8
+                    };
+                    out.put_pixel(
+                        x as u32,
+                        y as u32,
+                        Rgba([
+                            blend(p[0], np[0]),
+                            blend(p[1], np[1]),
+                            blend(p[2], np[2]),
+                            (out_a * 255.0).round().clamp(0.0, 255.0) as u8,
+                        ]),
+                    );
                 }
             }
         }
     }
-    cur
+    out
 }
 
 fn prepare_image_data_url(
@@ -1338,6 +1404,29 @@ mod tests {
         let text = String::from_utf8_lossy(&pdf[..pdf.len().min(600)]);
         assert!(text.starts_with("%PDF-1.4"));
         assert!(text.contains("/MediaBox [0 0 595.28 841.89]"));
+    }
+
+    #[test]
+    fn pixel_bleed_uses_circular_radius_and_preserves_colors() {
+        let mut img = RgbaImage::from_pixel(31, 31, Rgba([0, 0, 0, 0]));
+        for y in 13..=17 {
+            for x in 13..=17 {
+                img.put_pixel(x, y, Rgba([255, 0, 0, 255]));
+            }
+        }
+        let bled = apply_pixel_bleed(&img, 4);
+        // Yarıçap içi (dist=3, (15, 20)) tam opak kırmızı olmalı
+        let inner = bled.get_pixel(15, 20);
+        assert_eq!(inner[3], 255);
+        assert_eq!(inner[0], 255);
+        assert_eq!(inner[1], 0);
+        // Tam sınırda (dist=4, (15, 21)) yumuşatılmış alfa (~128) kırmızı olmalı
+        let cardinal = bled.get_pixel(15, 21);
+        assert!(cardinal[3] >= 120 && cardinal[3] <= 135, "cardinal alpha={}", cardinal[3]);
+        assert_eq!(cardinal[0], 255);
+        assert_eq!(cardinal[1], 0);
+        // Köşegen (21, 21) mesafe sqrt(32) ≈ 5.66 > 4.5 şeffaf kalmalı (kare yayılma olmamalı)
+        assert_eq!(bled.get_pixel(21, 21)[3], 0);
     }
 
     #[test]

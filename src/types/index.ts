@@ -991,6 +991,24 @@ export interface EraseColorResult {
   erasedPixels: number;
 }
 
+export interface EditedImageResult {
+  savedPath: string;
+  previewDataUrl: string;
+  width: number;
+  height: number;
+}
+
+export interface MaskedImageResult {
+  savedPath: string;
+  previewDataUrl: string;
+  width: number;
+  height: number;
+  xMm: number;
+  yMm: number;
+  widthMm: number;
+  heightMm: number;
+}
+
 export interface ImageShape {
   id: string;
   type: "image";

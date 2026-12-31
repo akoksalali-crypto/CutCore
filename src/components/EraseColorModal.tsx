@@ -1,18 +1,41 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Eraser, Minus, Plus, Redo2, RotateCcw, Undo2, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Brush,
+  Eraser,
+  Loader2,
+  Minus,
+  Plus,
+  Redo2,
+  RotateCcw,
+  Sparkles,
+  Undo2,
+  Wand2,
+  X,
+} from "lucide-react";
 import { useAppStore } from "../store/useAppStore";
 import { errorToText, tauriApi } from "../services/tauriApi";
-import { applyEraseColorOpsToBuffer } from "../utils/eraseColor";
-import type { EraseColorOp, ImageShape } from "../types";
+import { applyBrushStrokeToAlpha, applyEraseColorOpsToBuffer } from "../utils/eraseColor";
+import type { ImageShape } from "../types";
+
+type BgStudioTool = "wand" | "erase" | "restore";
+type BackdropMode = "checker" | "dark" | "light";
+
+const MAX_HISTORY = 25;
+
+function countErasedPixels(origAlpha: Uint8ClampedArray, workingAlpha: Uint8ClampedArray): number {
+  let count = 0;
+  for (let i = 0; i < origAlpha.length; i++) {
+    if (origAlpha[i] > 0 && workingAlpha[i] === 0) count += 1;
+  }
+  return count;
+}
 
 export function EraseColorModal() {
   const {
     eraseColorShapeId,
     setEraseColorShapeId,
     shapes,
-    machineSettings,
     updateShape,
-    updateShapeSilent,
     pushToast,
   } = useAppStore();
 
@@ -26,32 +49,154 @@ export function EraseColorModal() {
 
   const [sourceUrl, setSourceUrl] = useState<string | null>(null);
   const [imgDims, setImgDims] = useState<{ w: number; h: number } | null>(null);
-  const [ops, setOps] = useState<EraseColorOp[]>([]);
-  const [redoOps, setRedoOps] = useState<EraseColorOp[]>([]);
+  const [activeTool, setActiveTool] = useState<BgStudioTool>("wand");
+  const [backdrop, setBackdrop] = useState<BackdropMode>("checker");
+
+  // Sihirli değnek ayarları
   const [tolerancePct, setTolerancePct] = useState(16);
   const [contiguous, setContiguous] = useState(true);
   const [featherPx, setFeatherPx] = useState<0 | 1 | 2>(1);
+
+  // Fırça ayarları (Silgi / Geri Getir)
+  const [brushSizePx, setBrushSizePx] = useState(32);
+  const [brushHardnessPct, setBrushHardnessPct] = useState(75);
+
+  // Geçmiş & sayaçlar
+  const [historyIndex, setHistoryIndex] = useState(0);
+  const [historyLength, setHistoryLength] = useState(0);
   const [erasedCount, setErasedCount] = useState(0);
   const [hoverRgb, setHoverRgb] = useState<{ r: number; g: number; b: number; a: number } | null>(null);
   const [zoom, setZoom] = useState(1);
+
+  // AI ve kayıt durumu
+  const [busyAi, setBusyAi] = useState(false);
+  const [aiStatusText, setAiStatusText] = useState<string | null>(null);
   const [busySave, setBusySave] = useState(false);
 
-  const baseImgDataRef = useRef<ImageData | null>(null);
+  const origImgDataRef = useRef<ImageData | null>(null);
+  const origAlphaRef = useRef<Uint8ClampedArray | null>(null);
+  const workingAlphaRef = useRef<Uint8ClampedArray | null>(null);
+  const workingImgDataRef = useRef<ImageData | null>(null);
+  const historyRef = useRef<Uint8ClampedArray[]>([]);
+  const historyIdxRef = useRef<number>(0);
+
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const canvasWrapRef = useRef<HTMLDivElement | null>(null);
+  const brushCursorRef = useRef<HTMLDivElement | null>(null);
 
-  const close = () => {
+  const paintingRef = useRef<{ active: boolean; lastX: number; lastY: number; changed: boolean }>({
+    active: false,
+    lastX: 0,
+    lastY: 0,
+    changed: false,
+  });
+
+  const close = useCallback(() => {
     setEraseColorShapeId(null);
-  };
+  }, [setEraseColorShapeId]);
 
+  const syncHistoryState = useCallback(() => {
+    const origA = origAlphaRef.current;
+    const workA = workingAlphaRef.current;
+    setHistoryIndex(historyIdxRef.current);
+    setHistoryLength(historyRef.current.length);
+    if (origA && workA) {
+      setErasedCount(countErasedPixels(origA, workA));
+    } else {
+      setErasedCount(0);
+    }
+  }, []);
+
+  const renderWorkingToCanvas = useCallback(() => {
+    const canvas = canvasRef.current;
+    const origData = origImgDataRef.current;
+    const workA = workingAlphaRef.current;
+    if (!canvas || !origData || !workA) return;
+    if (canvas.width !== origData.width || canvas.height !== origData.height) {
+      canvas.width = origData.width;
+      canvas.height = origData.height;
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    let buf = workingImgDataRef.current;
+    if (!buf || buf.width !== origData.width || buf.height !== origData.height) {
+      buf = new ImageData(origData.width, origData.height);
+      workingImgDataRef.current = buf;
+    }
+    const dst = buf.data;
+    const src = origData.data;
+    const n = workA.length;
+    for (let i = 0; i < n; i++) {
+      const b = i * 4;
+      dst[b] = src[b];
+      dst[b + 1] = src[b + 1];
+      dst[b + 2] = src[b + 2];
+      dst[b + 3] = workA[i];
+    }
+    ctx.putImageData(buf, 0, 0);
+  }, []);
+
+  const pushSnapshot = useCallback(
+    (nextAlpha: Uint8ClampedArray) => {
+      let hist = historyRef.current.slice(0, historyIdxRef.current + 1);
+      hist.push(nextAlpha.slice());
+      if (hist.length > MAX_HISTORY) {
+        hist = hist.slice(hist.length - MAX_HISTORY);
+      }
+      historyRef.current = hist;
+      historyIdxRef.current = hist.length - 1;
+      workingAlphaRef.current = nextAlpha.slice();
+      renderWorkingToCanvas();
+      syncHistoryState();
+    },
+    [renderWorkingToCanvas, syncHistoryState],
+  );
+
+  const handleUndo = useCallback(() => {
+    if (historyIdxRef.current <= 0) return;
+    historyIdxRef.current -= 1;
+    workingAlphaRef.current = historyRef.current[historyIdxRef.current].slice();
+    renderWorkingToCanvas();
+    syncHistoryState();
+  }, [renderWorkingToCanvas, syncHistoryState]);
+
+  const handleRedo = useCallback(() => {
+    if (historyIdxRef.current >= historyRef.current.length - 1) return;
+    historyIdxRef.current += 1;
+    workingAlphaRef.current = historyRef.current[historyIdxRef.current].slice();
+    renderWorkingToCanvas();
+    syncHistoryState();
+  }, [renderWorkingToCanvas, syncHistoryState]);
+
+  const handleReset = useCallback(() => {
+    const origA = origAlphaRef.current;
+    if (!origA) return;
+    historyRef.current = [origA.slice()];
+    historyIdxRef.current = 0;
+    workingAlphaRef.current = origA.slice();
+    renderWorkingToCanvas();
+    syncHistoryState();
+  }, [renderWorkingToCanvas, syncHistoryState]);
+
+  // Kaynak görseli yükle
   useEffect(() => {
     if (!imgShape) {
       setSourceUrl(null);
       setImgDims(null);
-      setOps([]);
-      setRedoOps([]);
-      setErasedCount(0);
       setZoom(1);
-      baseImgDataRef.current = null;
+      setAiStatusText(null);
+      setBusyAi(false);
+      setActiveTool("wand");
+      origImgDataRef.current = null;
+      origAlphaRef.current = null;
+      workingAlphaRef.current = null;
+      workingImgDataRef.current = null;
+      historyRef.current = [];
+      historyIdxRef.current = 0;
+      setHistoryIndex(0);
+      setHistoryLength(0);
+      setErasedCount(0);
       return;
     }
 
@@ -59,7 +204,7 @@ export function EraseColorModal() {
     const fallback = imgShape.originalPreviewDataUrl || imgShape.previewDataUrl;
     if (imgShape.filePath) {
       void tauriApi
-        .readImageDataUrl(imgShape.filePath, 1600)
+        .readImageDataUrl(imgShape.filePath, 2400)
         .then((url) => {
           if (alive) setSourceUrl(url);
         })
@@ -74,6 +219,7 @@ export function EraseColorModal() {
     };
   }, [imgShape?.id, imgShape?.filePath]);
 
+  // Görsel piksellerini ImageData + Alpha olarak hazırla
   useEffect(() => {
     if (!sourceUrl) return;
     let alive = true;
@@ -88,173 +234,352 @@ export function EraseColorModal() {
       const ctx = off.getContext("2d");
       if (!ctx) return;
       ctx.drawImage(img, 0, 0);
-      baseImgDataRef.current = ctx.getImageData(0, 0, w, h);
+      const data = ctx.getImageData(0, 0, w, h);
+      const n = w * h;
+      const origA = new Uint8ClampedArray(n);
+      for (let i = 0; i < n; i++) {
+        origA[i] = data.data[i * 4 + 3];
+      }
+      origImgDataRef.current = data;
+      origAlphaRef.current = origA;
+      workingAlphaRef.current = origA.slice();
+      workingImgDataRef.current = new ImageData(new Uint8ClampedArray(data.data), w, h);
+      historyRef.current = [origA.slice()];
+      historyIdxRef.current = 0;
       setImgDims({ w, h });
-      setOps([]);
-      setRedoOps([]);
-      setErasedCount(0);
+      syncHistoryState();
     };
     img.src = sourceUrl;
     return () => {
       alive = false;
     };
-  }, [sourceUrl]);
+  }, [sourceUrl, syncHistoryState]);
 
-  // Önizleme canvas'ını ops listesine göre anında yeniden çiz
+  // Canvas mount olduğunda ilk çizimi yap
   useEffect(() => {
-    const base = baseImgDataRef.current;
-    const canvas = canvasRef.current;
-    if (!base || !canvas || !imgDims) return;
-    canvas.width = base.width;
-    canvas.height = base.height;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    const work = new Uint8ClampedArray(base.data);
-    const count = applyEraseColorOpsToBuffer(work, base.width, base.height, ops);
-    setErasedCount(count);
-    ctx.putImageData(new ImageData(work, base.width, base.height), 0, 0);
-  }, [imgDims, ops]);
+    if (imgDims) {
+      renderWorkingToCanvas();
+    }
+  }, [imgDims, renderWorkingToCanvas]);
 
+  // Klavye kısayolları: Esc, Ctrl+Z, Ctrl+Y, [ / ] fırça boyutu
   useEffect(() => {
     if (!imgShape) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        e.preventDefault();
         close();
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
         e.preventDefault();
-        if (e.shiftKey) {
-          setRedoOps((r) => {
-            if (r.length === 0) return r;
-            const top = r[r.length - 1];
-            setOps((prev) => [...prev, top]);
-            return r.slice(0, -1);
-          });
-        } else {
-          setOps((prev) => {
-            if (prev.length === 0) return prev;
-            const top = prev[prev.length - 1];
-            setRedoOps((r) => [...r, top]);
-            return prev.slice(0, -1);
-          });
-        }
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
         e.preventDefault();
-        setRedoOps((r) => {
-          if (r.length === 0) return r;
-          const top = r[r.length - 1];
-          setOps((prev) => [...prev, top]);
-          return r.slice(0, -1);
-        });
+        handleRedo();
+      } else if (e.key === "[") {
+        setBrushSizePx((s) => Math.max(4, s - 4));
+      } else if (e.key === "]") {
+        setBrushSizePx((s) => Math.min(120, s + 4));
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [imgShape]);
+  }, [imgShape, close, handleUndo, handleRedo]);
 
   if (!imgShape) return null;
 
-  const getNormCoords = (ev: React.MouseEvent<HTMLCanvasElement>): { xNorm: number; yNorm: number } | null => {
+  const getPixelCoords = (ev: { clientX: number; clientY: number }): { px: number; py: number; xNorm: number; yNorm: number } | null => {
     const canvas = canvasRef.current;
     if (!canvas) return null;
     const rect = canvas.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
     const xNorm = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
     const yNorm = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height));
-    return { xNorm, yNorm };
+    const px = xNorm * Math.max(0, canvas.width - 1);
+    const py = yNorm * Math.max(0, canvas.height - 1);
+    return { px, py, xNorm, yNorm };
   };
 
-  const handleCanvasClick = (ev: React.MouseEvent<HTMLCanvasElement>) => {
-    const pt = getNormCoords(ev);
+  const updateBrushCursor = (clientX: number, clientY: number) => {
+    const ring = brushCursorRef.current;
+    const canvas = canvasRef.current;
+    const wrap = canvasWrapRef.current;
+    if (!ring || !canvas || !wrap) return;
+    if (activeTool !== "erase" && activeTool !== "restore") {
+      ring.style.opacity = "0";
+      return;
+    }
+    const canvasRect = canvas.getBoundingClientRect();
+    const wrapRect = wrap.getBoundingClientRect();
+    if (canvasRect.width <= 0) return;
+    const scaleX = canvasRect.width / canvas.width;
+    const dia = Math.max(6, brushSizePx * scaleX);
+    const cx = clientX - wrapRect.left;
+    const cy = clientY - wrapRect.top;
+    ring.style.width = `${dia}px`;
+    ring.style.height = `${dia}px`;
+    ring.style.transform = `translate3d(${Math.round(cx - dia / 2)}px, ${Math.round(cy - dia / 2)}px, 0)`;
+    ring.style.opacity = "1";
+  };
+
+  const hideBrushCursor = () => {
+    if (brushCursorRef.current) brushCursorRef.current.style.opacity = "0";
+  };
+
+  const paintSegment = (x0: number, y0: number, x1: number, y1: number) => {
+    const origA = origAlphaRef.current;
+    const workA = workingAlphaRef.current;
+    const workImg = workingImgDataRef.current;
+    const canvas = canvasRef.current;
+    if (!origA || !workA || !workImg || !canvas) return;
+    const mode = activeTool === "restore" ? "restore" : "erase";
+    const dirty = applyBrushStrokeToAlpha(
+      workA,
+      origA,
+      canvas.width,
+      canvas.height,
+      x0,
+      y0,
+      x1,
+      y1,
+      brushSizePx / 2,
+      brushHardnessPct / 100,
+      mode,
+    );
+    if (!dirty) return;
+    paintingRef.current.changed = true;
+    const dst = workImg.data;
+    const w = canvas.width;
+    for (let y = dirty.minY; y <= dirty.maxY; y++) {
+      const rowOff = y * w;
+      for (let x = dirty.minX; x <= dirty.maxX; x++) {
+        const p = rowOff + x;
+        dst[p * 4 + 3] = workA[p];
+      }
+    }
+    const ctx = canvas.getContext("2d");
+    if (ctx) {
+      ctx.putImageData(
+        workImg,
+        0,
+        0,
+        dirty.minX,
+        dirty.minY,
+        dirty.maxX - dirty.minX + 1,
+        dirty.maxY - dirty.minY + 1,
+      );
+    }
+  };
+
+  const handlePointerDown = (ev: React.PointerEvent<HTMLCanvasElement>) => {
+    if (busyAi || busySave) return;
+    const pt = getPixelCoords(ev);
     if (!pt) return;
-    const nextOp: EraseColorOp = {
-      xNorm: pt.xNorm,
-      yNorm: pt.yNorm,
-      tolerancePct,
-      contiguous,
-      featherPx,
-    };
-    setOps((prev) => [...prev, nextOp]);
-    setRedoOps([]);
+
+    if (activeTool === "wand") {
+      const origData = origImgDataRef.current;
+      const workA = workingAlphaRef.current;
+      if (!origData || !workA) return;
+      const copy = new Uint8ClampedArray(origData.data);
+      for (let i = 0; i < workA.length; i++) {
+        copy[i * 4 + 3] = workA[i];
+      }
+      const erased = applyEraseColorOpsToBuffer(copy, origData.width, origData.height, [
+        {
+          xNorm: pt.xNorm,
+          yNorm: pt.yNorm,
+          tolerancePct,
+          contiguous,
+          featherPx,
+        },
+      ]);
+      if (erased === 0) {
+        pushToast("info", "Tıklanan alanda silinecek opak piksel bulunamadı.");
+        return;
+      }
+      const nextA = new Uint8ClampedArray(workA.length);
+      for (let i = 0; i < workA.length; i++) {
+        nextA[i] = copy[i * 4 + 3];
+      }
+      pushSnapshot(nextA);
+      return;
+    }
+
+    ev.currentTarget.setPointerCapture(ev.pointerId);
+    paintingRef.current = { active: true, lastX: pt.px, lastY: pt.py, changed: false };
+    paintSegment(pt.px, pt.py, pt.px, pt.py);
+    updateBrushCursor(ev.clientX, ev.clientY);
   };
 
-  const handleCanvasMove = (ev: React.MouseEvent<HTMLCanvasElement>) => {
-    const pt = getNormCoords(ev);
+  const handlePointerMove = (ev: React.PointerEvent<HTMLCanvasElement>) => {
+    updateBrushCursor(ev.clientX, ev.clientY);
+    const pt = getPixelCoords(ev);
     const canvas = canvasRef.current;
     if (!pt || !canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    const px = Math.min(canvas.width - 1, Math.max(0, Math.round(pt.xNorm * (canvas.width - 1))));
-    const py = Math.min(canvas.height - 1, Math.max(0, Math.round(pt.yNorm * (canvas.height - 1))));
-    const d = ctx.getImageData(px, py, 1, 1).data;
-    setHoverRgb({ r: d[0], g: d[1], b: d[2], a: d[3] });
+
+    if (paintingRef.current.active && (activeTool === "erase" || activeTool === "restore")) {
+      paintSegment(paintingRef.current.lastX, paintingRef.current.lastY, pt.px, pt.py);
+      paintingRef.current.lastX = pt.px;
+      paintingRef.current.lastY = pt.py;
+      return;
+    }
+
+    const workImg = workingImgDataRef.current;
+    if (workImg) {
+      const ix = Math.min(workImg.width - 1, Math.max(0, Math.round(pt.px)));
+      const iy = Math.min(workImg.height - 1, Math.max(0, Math.round(pt.py)));
+      const b = (iy * workImg.width + ix) * 4;
+      setHoverRgb({
+        r: workImg.data[b],
+        g: workImg.data[b + 1],
+        b: workImg.data[b + 2],
+        a: workImg.data[b + 3],
+      });
+    }
   };
 
-  const handleUndo = () => {
-    setOps((prev) => {
-      if (prev.length === 0) return prev;
-      const top = prev[prev.length - 1];
-      setRedoOps((r) => [...r, top]);
-      return prev.slice(0, -1);
-    });
+  const handlePointerUp = () => {
+    if (!paintingRef.current.active) return;
+    const changed = paintingRef.current.changed;
+    paintingRef.current.active = false;
+    paintingRef.current.changed = false;
+    if (changed && workingAlphaRef.current) {
+      pushSnapshot(workingAlphaRef.current);
+    }
   };
 
-  const handleRedo = () => {
-    setRedoOps((r) => {
-      if (r.length === 0) return r;
-      const top = r[r.length - 1];
-      setOps((prev) => [...prev, top]);
-      return r.slice(0, -1);
-    });
+  const handleAiRemoveBg = async () => {
+    const origData = origImgDataRef.current;
+    const origA = origAlphaRef.current;
+    if (!origData || !origA || busyAi || busySave) return;
+
+    setBusyAi(true);
+    setAiStatusText("AI modeli hazırlanıyor (ilk kullanımda indirilir)...");
+    try {
+      const off = document.createElement("canvas");
+      off.width = origData.width;
+      off.height = origData.height;
+      const offCtx = off.getContext("2d");
+      if (!offCtx) throw new Error("Canvas bağlamı oluşturulamadı.");
+      offCtx.putImageData(origData, 0, 0);
+      const srcBlob = await new Promise<Blob>((resolve, reject) => {
+        off.toBlob((b) => (b ? resolve(b) : reject(new Error("Görsel Blob üretilemedi."))), "image/png");
+      });
+
+      const { removeBackground } = await import("@imgly/background-removal");
+      const outBlob = await removeBackground(srcBlob, {
+        model: "isnet_quint8",
+        output: { format: "image/png" },
+        progress: (key: string, current: number, total: number) => {
+          const pct = total > 0 ? Math.min(100, Math.round((current / total) * 100)) : 0;
+          if (key.includes("fetch")) {
+            setAiStatusText(`AI modeli indiriliyor... %${pct}`);
+          } else {
+            setAiStatusText(`Arka plan ayrıştırılıyor... %${pct}`);
+          }
+        },
+      });
+
+      const outUrl = URL.createObjectURL(outBlob);
+      try {
+        const resImg = await new Promise<HTMLImageElement>((resolve, reject) => {
+          const im = new window.Image();
+          im.onload = () => resolve(im);
+          im.onerror = () => reject(new Error("AI çıktısı okunamadı."));
+          im.src = outUrl;
+        });
+        offCtx.clearRect(0, 0, off.width, off.height);
+        offCtx.drawImage(resImg, 0, 0, off.width, off.height);
+        const aiData = offCtx.getImageData(0, 0, off.width, off.height).data;
+        const nextA = new Uint8ClampedArray(origA.length);
+        for (let i = 0; i < origA.length; i++) {
+          nextA[i] = Math.min(origA[i], aiData[i * 4 + 3]);
+        }
+        pushSnapshot(nextA);
+        setActiveTool("erase");
+        pushToast(
+          "success",
+          "AI arka plan temizlendi — ince rötuş için Silgi / Geri Getir fırçasını kullanabilirsiniz.",
+        );
+      } finally {
+        URL.revokeObjectURL(outUrl);
+      }
+    } catch (err) {
+      pushToast(
+        "error",
+        `AI arka plan kaldırma başarısız: ${errorToText(err)}. İlk kullanımda internet bağlantısı gerekebilir.`,
+      );
+    } finally {
+      setBusyAi(false);
+      setAiStatusText(null);
+    }
   };
 
   const handleApply = async () => {
-    if (ops.length === 0) {
+    if (historyIdxRef.current === 0) {
       close();
       return;
     }
-    if (!imgShape.filePath) {
-      pushToast("error", "Görselin disk dosyası bulunamadı.");
+    const origData = origImgDataRef.current;
+    const workA = workingAlphaRef.current;
+    if (!origData || !workA) {
+      close();
       return;
     }
     setBusySave(true);
     try {
-      const res = await tauriApi.eraseImageColorSave(imgShape.filePath, imgShape.id, ops);
-      const isVinyl = machineSettings.machineMode === "vinyl_plotter";
+      const off = document.createElement("canvas");
+      off.width = origData.width;
+      off.height = origData.height;
+      const ctx = off.getContext("2d");
+      if (!ctx) throw new Error("Canvas bağlamı oluşturulamadı.");
+      const out = new ImageData(origData.width, origData.height);
+      const src = origData.data;
+      const dst = out.data;
+      for (let i = 0; i < workA.length; i++) {
+        const b = i * 4;
+        const a = workA[i];
+        dst[b] = a === 0 ? 0 : src[b];
+        dst[b + 1] = a === 0 ? 0 : src[b + 1];
+        dst[b + 2] = a === 0 ? 0 : src[b + 2];
+        dst[b + 3] = a;
+      }
+      ctx.putImageData(out, 0, 0);
+      const pngDataUrl = off.toDataURL("image/png");
+      const res = await tauriApi.saveEditedImagePng(imgShape.id, pngDataUrl);
       updateShape(imgShape.id, {
         filePath: res.savedPath,
         originalPreviewDataUrl: res.previewDataUrl,
         previewDataUrl: res.previewDataUrl,
+        naturalWidth: res.width,
+        naturalHeight: res.height,
       });
-      if (!isVinyl) {
-        void tauriApi
-          .processImageForLaser({
-            id: imgShape.id,
-            path: res.savedPath,
-            targetWidthMm: Math.max(2, imgShape.width),
-            dpi: imgShape.dpi,
-            mode: imgShape.mode,
-            brightness: imgShape.brightness,
-            contrast: imgShape.contrast,
-            invert: imgShape.invert,
-            gamma: imgShape.gamma ?? 1.0,
-            enhanceAmount: imgShape.enhanceAmount ?? 0.0,
-            crop: imgShape.crop,
-          })
-          .then((proc) => updateShapeSilent(imgShape.id, { previewDataUrl: proc.previewDataUrl }))
-          .catch(() => {});
-      }
       pushToast(
         "success",
-        `Arka plan temizlendi (${res.erasedPixels.toLocaleString("tr-TR")} piksel şeffaflaştırıldı).`,
+        `Arka plan kaydedildi (${erasedCount.toLocaleString("tr-TR")} piksel şeffaflaştırıldı).`,
       );
       close();
     } catch (err) {
-      pushToast("error", `Renk silme hatası: ${errorToText(err)}`);
+      pushToast("error", `Kaydetme hatası: ${errorToText(err)}`);
     } finally {
       setBusySave(false);
     }
   };
+
+  const backdropStyle: React.CSSProperties =
+    backdrop === "dark"
+      ? { backgroundColor: "#0f172a" }
+      : backdrop === "light"
+        ? { backgroundColor: "#ffffff" }
+        : {
+            backgroundImage:
+              "linear-gradient(45deg, #cbd5e1 25%, transparent 25%), linear-gradient(-45deg, #cbd5e1 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #cbd5e1 75%), linear-gradient(-45deg, transparent 75%, #cbd5e1 75%)",
+            backgroundSize: "16px 16px",
+            backgroundPosition: "0 0, 0 8px, 8px -8px, -8px 0px",
+            backgroundColor: "#f8fafc",
+          };
+
+  const canUndo = historyIndex > 0;
+  const canRedo = historyIndex < historyLength - 1;
 
   return (
     <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
@@ -262,20 +587,20 @@ export function EraseColorModal() {
         {/* Başlık */}
         <div className="px-4 py-2.5 border-b border-border bg-panel-alt flex items-center justify-between gap-3">
           <div className="flex items-center gap-2">
-            <Eraser className="w-4 h-4 text-purple-400" />
+            <Sparkles className="w-4 h-4 text-accent" />
             <div>
               <h2 className="text-sm font-semibold text-text">
-                Arka Plan Renk Silici (Sihirli Değnek)
+                Arka Plan Temizleme Stüdyosu
               </h2>
               <p className="text-[11px] text-muted">
-                Şeffaflaştırmak istediğiniz arka plan rengine tıklayın. İşlem kayıpsız yeni PNG olarak kaydedilir.
+                Tek Tık AI, Sihirli Değnek, Silgi ve Geri Getir fırçalarıyla kayıpsız şeffaf PNG oluşturun.
               </p>
             </div>
           </div>
           <div className="flex items-center gap-1.5">
             <button
               type="button"
-              disabled={ops.length === 0}
+              disabled={!canUndo || busyAi}
               onClick={handleUndo}
               title="Geri Al (Ctrl+Z)"
               className="h-7 px-2 rounded border border-border bg-surface text-xs text-text disabled:opacity-40 flex items-center gap-1"
@@ -284,7 +609,7 @@ export function EraseColorModal() {
             </button>
             <button
               type="button"
-              disabled={redoOps.length === 0}
+              disabled={!canRedo || busyAi}
               onClick={handleRedo}
               title="Yinele (Ctrl+Y)"
               className="h-7 px-2 rounded border border-border bg-surface text-xs text-text disabled:opacity-40 flex items-center gap-1"
@@ -293,11 +618,8 @@ export function EraseColorModal() {
             </button>
             <button
               type="button"
-              disabled={ops.length === 0}
-              onClick={() => {
-                setOps([]);
-                setRedoOps([]);
-              }}
+              disabled={!canUndo || busyAi}
+              onClick={handleReset}
               className="h-7 px-2 rounded border border-border bg-surface text-xs text-text disabled:opacity-40 flex items-center gap-1"
             >
               <RotateCcw className="w-3.5 h-3.5" />
@@ -315,77 +637,217 @@ export function EraseColorModal() {
 
         {/* Gövde */}
         <div className="flex-1 min-h-0 flex">
-          <div className="w-64 border-r border-border p-3.5 space-y-3 text-xs overflow-y-auto shrink-0">
-            <label className="block space-y-1">
-              <div className="flex justify-between text-[11px]">
-                <span className="text-muted">Tolerans</span>
-                <span className="font-mono text-text">%{tolerancePct}</span>
-              </div>
-              <input
-                type="range"
-                min={1}
-                max={60}
-                step={1}
-                value={tolerancePct}
-                onChange={(e) => setTolerancePct(Number(e.target.value))}
-                className="w-full accent-[var(--lc-accent)]"
-              />
-            </label>
+          <div className="w-64 border-r border-border p-3.5 space-y-3.5 text-xs overflow-y-auto shrink-0">
+            {/* Tek Tık AI */}
+            <div className="space-y-1.5">
+              <button
+                type="button"
+                disabled={!imgDims || busyAi || busySave}
+                onClick={() => void handleAiRemoveBg()}
+                className="w-full h-9 rounded-lg bg-gradient-to-r from-violet-600 to-emerald-500 hover:opacity-95 text-white font-semibold text-xs flex items-center justify-center gap-1.5 shadow-sm disabled:opacity-45"
+              >
+                {busyAi ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>İşleniyor...</span>
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>Tek Tık AI Arka Plan Sil</span>
+                  </>
+                )}
+              </button>
+              {aiStatusText ? (
+                <div className="text-[10px] text-accent font-medium text-center leading-snug">
+                  {aiStatusText}
+                </div>
+              ) : (
+                <div className="text-[10px] text-muted leading-snug">
+                  Fotoğraf yerel ONNX/WASM ile işlenir; ilk kullanımdan sonra çevrimdışı çalışır.
+                </div>
+              )}
+            </div>
 
-            <div className="space-y-1">
-              <div className="text-[10px] font-semibold text-muted uppercase">Seçim Modu</div>
-              <div className="grid grid-cols-1 gap-1">
-                <button
-                  type="button"
-                  onClick={() => setContiguous(true)}
-                  className={`h-7 px-2 rounded border text-left text-[11px] ${
-                    contiguous
-                      ? "border-accent bg-accent/15 text-accent font-medium"
-                      : "border-border bg-bg text-muted hover:text-text"
-                  }`}
-                >
-                  Bitişik Alan (Sihirli Değnek)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setContiguous(false)}
-                  className={`h-7 px-2 rounded border text-left text-[11px] ${
-                    !contiguous
-                      ? "border-accent bg-accent/15 text-accent font-medium"
-                      : "border-border bg-bg text-muted hover:text-text"
-                  }`}
-                >
-                  Tüm Eşleşen Pikseller
-                </button>
+            {/* Araç seçici */}
+            <div className="space-y-1 pt-2 border-t border-border">
+              <div className="text-[10px] font-semibold text-muted uppercase">Düzenleme Aracı</div>
+              <div className="grid grid-cols-3 gap-1">
+                {(
+                  [
+                    { id: "wand", label: "Değnek", icon: Wand2 },
+                    { id: "erase", label: "Silgi", icon: Eraser },
+                    { id: "restore", label: "Geri Getir", icon: Brush },
+                  ] as const
+                ).map((t) => {
+                  const Icon = t.icon;
+                  const active = activeTool === t.id;
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => setActiveTool(t.id)}
+                      className={`h-12 rounded-md border flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors ${
+                        active
+                          ? t.id === "restore"
+                            ? "border-emerald-500 bg-emerald-500/15 text-emerald-700"
+                            : "border-accent bg-accent/15 text-accent"
+                          : "border-border bg-bg text-muted hover:text-text"
+                      }`}
+                    >
+                      <Icon className="w-3.5 h-3.5" />
+                      <span>{t.label}</span>
+                    </button>
+                  );
+                })}
               </div>
             </div>
 
-            <div className="space-y-1">
-              <div className="text-[10px] font-semibold text-muted uppercase">
-                Kenar Temizleme (De-fringe)
+            {/* Araca göre kontroller */}
+            {activeTool === "wand" ? (
+              <div className="space-y-3">
+                <label className="block space-y-1">
+                  <div className="flex justify-between text-[11px]">
+                    <span className="text-muted">Tolerans</span>
+                    <span className="font-mono text-text">%{tolerancePct}</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={1}
+                    max={60}
+                    step={1}
+                    value={tolerancePct}
+                    onChange={(e) => setTolerancePct(Number(e.target.value))}
+                    className="w-full accent-[var(--lc-accent)]"
+                  />
+                </label>
+
+                <div className="space-y-1">
+                  <div className="text-[10px] font-semibold text-muted uppercase">Seçim Modu</div>
+                  <div className="grid grid-cols-1 gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setContiguous(true)}
+                      className={`h-7 px-2 rounded border text-left text-[11px] ${
+                        contiguous
+                          ? "border-accent bg-accent/15 text-accent font-medium"
+                          : "border-border bg-bg text-muted hover:text-text"
+                      }`}
+                    >
+                      Bitişik Alan (Sihirli Değnek)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setContiguous(false)}
+                      className={`h-7 px-2 rounded border text-left text-[11px] ${
+                        !contiguous
+                          ? "border-accent bg-accent/15 text-accent font-medium"
+                          : "border-border bg-bg text-muted hover:text-text"
+                      }`}
+                    >
+                      Tüm Eşleşen Pikseller
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <div className="text-[10px] font-semibold text-muted uppercase">
+                    Kenar Temizleme (De-fringe)
+                  </div>
+                  <div className="grid grid-cols-3 gap-1">
+                    {([0, 1, 2] as const).map((f) => (
+                      <button
+                        key={f}
+                        type="button"
+                        onClick={() => setFeatherPx(f)}
+                        className={`h-6 rounded border text-[11px] font-mono ${
+                          featherPx === f
+                            ? "border-accent bg-accent/15 text-accent font-medium"
+                            : "border-border bg-bg text-muted hover:text-text"
+                        }`}
+                      >
+                        {f} px
+                      </button>
+                    ))}
+                  </div>
+                </div>
               </div>
+            ) : (
+              <div className="space-y-3">
+                <label className="block space-y-1">
+                  <div className="flex justify-between text-[11px]">
+                    <span className="text-muted">Fırça Boyutu ([ / ])</span>
+                    <span className="font-mono text-text">{brushSizePx} px</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={4}
+                    max={120}
+                    step={2}
+                    value={brushSizePx}
+                    onChange={(e) => setBrushSizePx(Number(e.target.value))}
+                    className="w-full accent-[var(--lc-accent)]"
+                  />
+                </label>
+
+                <label className="block space-y-1">
+                  <div className="flex justify-between text-[11px]">
+                    <span className="text-muted">Kenar Sertliği</span>
+                    <span className="font-mono text-text">%{brushHardnessPct}</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={5}
+                    value={brushHardnessPct}
+                    onChange={(e) => setBrushHardnessPct(Number(e.target.value))}
+                    className="w-full accent-[var(--lc-accent)]"
+                  />
+                </label>
+
+                <div className="text-[10px] text-muted leading-snug">
+                  {activeTool === "erase"
+                    ? "Silmek istediğiniz piksellerin üzerinden fırçayla geçin."
+                    : "Orijinal görsel piksellerini geri yüklemek için fırçayla boyayın."}
+                </div>
+              </div>
+            )}
+
+            {/* Zemin görünümü */}
+            <div className="space-y-1 pt-2 border-t border-border">
+              <div className="text-[10px] font-semibold text-muted uppercase">Önizleme Zemini</div>
               <div className="grid grid-cols-3 gap-1">
-                {([0, 1, 2] as const).map((f) => (
+                {(
+                  [
+                    { id: "checker", label: "Dama" },
+                    { id: "dark", label: "Koyu" },
+                    { id: "light", label: "Açık" },
+                  ] as const
+                ).map((b) => (
                   <button
-                    key={f}
+                    key={b.id}
                     type="button"
-                    onClick={() => setFeatherPx(f)}
-                    className={`h-6 rounded border text-[11px] font-mono ${
-                      featherPx === f
-                        ? "border-purple-500 bg-purple-500/20 text-purple-300 font-medium"
+                    onClick={() => setBackdrop(b.id)}
+                    className={`h-6 rounded border text-[10px] ${
+                      backdrop === b.id
+                        ? "border-accent bg-accent/15 text-accent font-medium"
                         : "border-border bg-bg text-muted hover:text-text"
                     }`}
                   >
-                    {f} px
+                    {b.label}
                   </button>
                 ))}
               </div>
             </div>
 
+            {/* Bilgi & yakınlaştırma */}
             <div className="pt-2 border-t border-border space-y-1.5 text-[11px]">
               <div className="flex justify-between">
-                <span className="text-muted">Adım sayısı:</span>
-                <span className="font-mono text-text">{ops.length}</span>
+                <span className="text-muted">Adım:</span>
+                <span className="font-mono text-text">
+                  {historyIndex}/{Math.max(0, historyLength - 1)}
+                </span>
               </div>
               <div className="flex justify-between">
                 <span className="text-muted">Silinen piksel:</span>
@@ -427,7 +889,8 @@ export function EraseColorModal() {
           </div>
 
           <div
-            className="flex-1 min-w-0 min-h-0 overflow-auto p-6 flex items-center justify-center bg-bg"
+            ref={canvasWrapRef}
+            className="flex-1 min-w-0 min-h-0 relative overflow-auto p-6 flex items-center justify-center bg-bg"
             onWheel={(e) => {
               if (e.ctrlKey || Math.abs(e.deltaY) > 0) {
                 const step = e.deltaY < 0 ? 0.15 : -0.15;
@@ -440,25 +903,37 @@ export function EraseColorModal() {
                 style={{
                   transform: `scale(${zoom})`,
                   transformOrigin: "center center",
-                  backgroundImage:
-                    "linear-gradient(45deg, #cbd5e1 25%, transparent 25%), linear-gradient(-45deg, #cbd5e1 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #cbd5e1 75%), linear-gradient(-45deg, transparent 75%, #cbd5e1 75%)",
-                  backgroundSize: "16px 16px",
-                  backgroundPosition: "0 0, 0 8px, 8px -8px, -8px 0px",
-                  backgroundColor: "#f8fafc",
+                  ...backdropStyle,
                 }}
                 className="shadow-xl border border-border rounded"
               >
                 <canvas
                   ref={canvasRef}
-                  onClick={handleCanvasClick}
-                  onMouseMove={handleCanvasMove}
-                  onMouseLeave={() => setHoverRgb(null)}
-                  className="block max-w-[680px] max-h-[62vh] w-auto h-auto cursor-crosshair"
+                  onPointerDown={handlePointerDown}
+                  onPointerMove={handlePointerMove}
+                  onPointerUp={handlePointerUp}
+                  onPointerCancel={handlePointerUp}
+                  onPointerLeave={() => {
+                    hideBrushCursor();
+                    setHoverRgb(null);
+                  }}
+                  className={`block max-w-[680px] max-h-[62vh] w-auto h-auto touch-none ${
+                    activeTool === "wand" ? "cursor-crosshair" : "cursor-none"
+                  }`}
                 />
               </div>
             ) : (
               <div className="text-xs text-muted">Görsel yükleniyor...</div>
             )}
+
+            {/* Canlı fırça imleci (60 FPS DOM ref) */}
+            <div
+              ref={brushCursorRef}
+              className={`pointer-events-none absolute top-0 left-0 rounded-full border-2 shadow-sm ${
+                activeTool === "restore" ? "border-emerald-500 bg-emerald-500/15" : "border-rose-500 bg-rose-500/15"
+              }`}
+              style={{ opacity: 0, width: 24, height: 24, transform: "translate3d(-9999px, -9999px, 0)" }}
+            />
           </div>
         </div>
 
@@ -473,9 +948,9 @@ export function EraseColorModal() {
           </button>
           <button
             type="button"
-            disabled={busySave || !imgDims}
+            disabled={busySave || busyAi || !imgDims}
             onClick={() => void handleApply()}
-            className="h-8 px-4 rounded bg-purple-600 hover:bg-purple-500 text-white text-xs font-semibold disabled:opacity-40"
+            className="h-8 px-4 rounded bg-accent hover:opacity-95 text-white text-xs font-semibold disabled:opacity-40"
           >
             {busySave ? "Kaydediliyor..." : "Uygula (Şeffaf PNG)"}
           </button>

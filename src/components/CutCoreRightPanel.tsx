@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import {
   ArrowDown,
+  ArrowLeftRight,
   ArrowUp,
   ChevronDown,
   ChevronRight,
@@ -16,12 +17,28 @@ import {
   Scissors,
   Send,
   Settings2,
+  SlidersHorizontal,
   Sparkles,
 } from "lucide-react";
 import { createShapeId, useAppStore } from "../store/useAppStore";
 import { errorToText, tauriApi } from "../services/tauriApi";
 import { buildVectorShapeFromPolylines, shapeToWorldPolylines } from "../utils/cadGeometry";
 import { computeCroppedWorldTransform } from "../utils/imageCrop";
+import {
+  MASK_SHAPE_PRESETS,
+  buildPresetMaskSubpath,
+  type MaskShapePreset,
+} from "../utils/imageMaskShapes";
+import {
+  MATERIAL_COLOR_SWATCHES,
+  MATERIAL_FINISH_LABELS,
+  MATERIAL_SIZE_PRESETS,
+  WORKSPACE_MATERIAL_PRESETS,
+  checkShapesOutsideMaterial,
+  resolveMaterialBoundsMm,
+  type MaterialFinish,
+} from "../utils/workspaceMaterial";
+import { VINYL_MATERIAL_PRESETS } from "../data/vinylPresets";
 import {
   STICKER_CUT_MODE_LABELS,
   generateStickerContoursForImages,
@@ -48,7 +65,12 @@ export function CutCoreRightPanel() {
     workHeightMm,
     machineSettings,
     setMachineSettings,
+    workspaceMaterial,
+    setWorkspaceMaterial,
+    materialPreviewMode,
+    setMaterialPreviewMode,
     setActiveWorkspaceTab,
+    activeLayerId,
     setActiveLayerId,
     createCustomLayer,
     updateLayer,
@@ -61,6 +83,7 @@ export function CutCoreRightPanel() {
     setEraseColorShapeId,
     setTraceModalOpen,
     addShapes,
+    deleteSelectedShape,
     pushToast,
   } = useAppStore();
 
@@ -71,6 +94,8 @@ export function CutCoreRightPanel() {
   const [stickerRemoveHoles, setStickerRemoveHoles] = useState(true);
   const [busySticker, setBusySticker] = useState(false);
   const [busyTrim, setBusyTrim] = useState(false);
+  const [busyMask, setBusyMask] = useState(false);
+  const [keepMaskCutLine, setKeepMaskCutLine] = useState(true);
 
   const [weedOpen, setWeedOpen] = useState(false);
   const [weedMarginMm, setWeedMarginMm] = useState(4);
@@ -81,8 +106,86 @@ export function CutCoreRightPanel() {
   const [regFourCorners, setRegFourCorners] = useState(false);
 
   const selectedShape = shapes.find((s) => s.id === selectedShapeId) ?? null;
+  const selectedImages = shapes.filter(
+    (s): s is ImageShape => selectedShapeIds.includes(s.id) && s.type === "image",
+  );
+  const selectedVectorsForMask = shapes.filter(
+    (s) => selectedShapeIds.includes(s.id) && s.type !== "image",
+  );
   const selectedImage: ImageShape | null =
-    selectedShape?.type === "image" ? selectedShape : null;
+    selectedShape?.type === "image"
+      ? selectedShape
+      : selectedImages.length === 1
+        ? selectedImages[0]
+        : null;
+
+  const handleApplyMaskToImage = async (
+    img: ImageShape,
+    preset?: MaskShapePreset,
+  ) => {
+    const maskPaths = preset
+      ? [buildPresetMaskSubpath(img, preset)]
+      : selectedVectorsForMask.flatMap((v) => shapeToWorldPolylines(v));
+    if (maskPaths.length === 0) {
+      pushToast("info", "Maskelemek için en az 1 kapalı vektör seçin veya hazır şekil kullanın.");
+      return;
+    }
+    setBusyMask(true);
+    try {
+      const res = await tauriApi.maskImageRgba({
+        id: img.id,
+        sourcePath: img.filePath || undefined,
+        fallbackDataUrl: img.originalPreviewDataUrl || img.previewDataUrl,
+        imgX: img.x,
+        imgY: img.y,
+        imgW: img.width,
+        imgH: img.height,
+        imgRotation: img.rotation,
+        crop: img.crop,
+        maskPaths,
+        trimToMask: true,
+      });
+      updateShape(img.id, {
+        filePath: res.savedPath,
+        originalPreviewDataUrl: res.previewDataUrl,
+        previewDataUrl: res.previewDataUrl,
+        naturalWidth: res.width,
+        naturalHeight: res.height,
+        x: res.xMm,
+        y: res.yMm,
+        width: res.widthMm,
+        height: res.heightMm,
+        crop: undefined,
+      });
+
+      if (preset && keepMaskCutLine) {
+        const cutLayerId = layers.some((l) => l.id === activeLayerId)
+          ? activeLayerId
+          : layers[0]?.id ?? "layer-cut";
+        const vecShape = buildVectorShapeFromPolylines(createShapeId("mask"), cutLayerId, maskPaths);
+        if (vecShape) {
+          addShapes([vecShape], false);
+          selectShapes([img.id, vecShape.id]);
+        }
+      } else if (!preset && !keepMaskCutLine && selectedVectorsForMask.length > 0) {
+        const vecIds = selectedVectorsForMask.map((v) => v.id);
+        selectShapes(vecIds);
+        deleteSelectedShape();
+        selectShapes([img.id]);
+      }
+
+      pushToast(
+        "success",
+        keepMaskCutLine
+          ? "Görsel şekle kırpıldı (Kesim çizgisi korundu)."
+          : "Görsel şekle kırpıldı.",
+      );
+    } catch (err) {
+      pushToast("error", `Maskeleme hatası: ${errorToText(err)}`);
+    } finally {
+      setBusyMask(false);
+    }
+  };
 
   const focusedLayer = layers.find((l) => l.id === focusedLayerId) ?? layers[0] ?? null;
 
@@ -96,6 +199,73 @@ export function CutCoreRightPanel() {
     MAT_SIZE_PRESETS.find(
       (p) => Math.abs(p.w - workWidthMm) < 0.5 && Math.abs(p.h - workHeightMm) < 0.5,
     )?.id ?? "custom";
+
+  const currentMaterialSizeId =
+    Math.abs(workspaceMaterial.widthMm - workWidthMm) < 0.5 &&
+    Math.abs(workspaceMaterial.heightMm - workHeightMm) < 0.5
+      ? "match_mat"
+      : MATERIAL_SIZE_PRESETS.find(
+          (p) =>
+            Math.abs(p.w - workspaceMaterial.widthMm) < 0.5 &&
+            Math.abs(p.h - workspaceMaterial.heightMm) < 0.5,
+        )?.id ?? "custom";
+
+  const matBounds = useMemo(
+    () => resolveMaterialBoundsMm(workspaceMaterial, workWidthMm, workHeightMm),
+    [workspaceMaterial, workWidthMm, workHeightMm],
+  );
+
+  const matOverflow = useMemo(() => {
+    if (!workspaceMaterial.enabled || shapes.length === 0) {
+      return { outCount: 0, outIds: [] as string[] };
+    }
+    const vis = new Set(layers.filter((l) => l.visible).map((l) => l.id));
+    return checkShapesOutsideMaterial(shapes, matBounds, vis);
+  }, [workspaceMaterial.enabled, shapes, layers, matBounds]);
+
+  const linkedVinylPreset = useMemo(
+    () =>
+      workspaceMaterial.linkedVinylPresetId
+        ? VINYL_MATERIAL_PRESETS.find((v) => v.id === workspaceMaterial.linkedVinylPresetId) ?? null
+        : null,
+    [workspaceMaterial.linkedVinylPresetId],
+  );
+
+  const handleApplyMaterialCutPreset = () => {
+    if (!linkedVinylPreset) return;
+    setMachineSettings({
+      vinyl: {
+        ...(machineSettings.vinyl ?? {
+          mechanism: "gpgl",
+          penUpVal: 90,
+          penDownVal: 25,
+          penDwellSec: 0.08,
+          bladeOffsetMm: 0.25,
+          swivelMinAngleDeg: 20,
+          outputHpgl: false,
+          overcutMm: 0.3,
+          hpglForceGf: 14,
+          mirrorHorizontal: false,
+          hpglEndpoint: "",
+        }),
+        bladeOffsetMm: linkedVinylPreset.bladeOffsetMm,
+        overcutMm: linkedVinylPreset.overcutMm,
+        hpglForceGf: linkedVinylPreset.hpglForceGf,
+        mirrorHorizontal: linkedVinylPreset.mirrorHorizontal,
+      },
+    });
+    const targetLayer = layers.find((l) => l.id === activeLayerId) ?? layers[0];
+    if (targetLayer) {
+      updateLayer(targetLayer.id, {
+        speedMmMin: linkedVinylPreset.speedMmMin,
+        passes: linkedVinylPreset.passes,
+      });
+    }
+    pushToast(
+      "success",
+      `${linkedVinylPreset.name} kesim ayarları uygulandı (Basınç: ${linkedVinylPreset.hpglForceGf}, Hız: ${linkedVinylPreset.speedMmMin}, ${linkedVinylPreset.passes} geçiş${linkedVinylPreset.mirrorHorizontal ? ", Ayna açık" : ""}).`,
+    );
+  };
 
   const handleStickerGenerate = () => {
     if (!selectedImage) return;
@@ -190,6 +360,248 @@ export function CutCoreRightPanel() {
           </label>
         </div>
 
+        {/* Malzeme Seçimi, Renk, Ebat & Önizleme */}
+        <div className="pt-2.5 border-t border-border/80 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <label className="flex items-center gap-1.5 text-[11px] font-semibold text-text cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={workspaceMaterial.enabled}
+                onChange={(e) => setWorkspaceMaterial({ enabled: e.target.checked })}
+                className="accent-[var(--lc-accent)]"
+              />
+              <span>Malzeme Sayfası</span>
+            </label>
+            {linkedVinylPreset && (
+              <button
+                type="button"
+                onClick={handleApplyMaterialCutPreset}
+                title={`${linkedVinylPreset.name} — Basınç: ${linkedVinylPreset.hpglForceGf}, Hız: ${linkedVinylPreset.speedMmMin}, Ofset: ${linkedVinylPreset.bladeOffsetMm} mm`}
+                className="h-5 px-1.5 rounded border border-border bg-panel hover:border-accent text-[9.5px] text-accent flex items-center gap-1"
+              >
+                <SlidersHorizontal className="w-2.5 h-2.5" />
+                <span>Kesime Uygula</span>
+              </button>
+            )}
+          </div>
+
+          <select
+            value={workspaceMaterial.presetId}
+            onChange={(e) => {
+              const found = WORKSPACE_MATERIAL_PRESETS.find((p) => p.id === e.target.value);
+              if (!found) return;
+              setWorkspaceMaterial({
+                enabled: true,
+                presetId: found.id,
+                name: found.name,
+                colorHex: found.colorHex,
+                finish: found.finish,
+                linkedVinylPresetId: found.linkedVinylPresetId,
+              });
+            }}
+            className="w-full h-7 rounded-md bg-panel border border-border px-2 text-[11px] text-text"
+          >
+            {WORKSPACE_MATERIAL_PRESETS.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+          </select>
+
+          {/* Renk Kartelası */}
+          <div className="space-y-1">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10px] text-muted">Renk &amp; Yüzey</span>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="color"
+                  value={workspaceMaterial.colorHex}
+                  onChange={(e) => setWorkspaceMaterial({ colorHex: e.target.value.toUpperCase() })}
+                  title="Özel malzeme rengi seç"
+                  className="w-5 h-5 rounded border border-border bg-transparent cursor-pointer p-0"
+                />
+                <span className="font-mono text-[10px] text-muted">{workspaceMaterial.colorHex}</span>
+                <select
+                  value={workspaceMaterial.finish}
+                  onChange={(e) =>
+                    setWorkspaceMaterial({ finish: e.target.value as MaterialFinish })
+                  }
+                  className="h-5 rounded bg-panel border border-border px-1 text-[10px] text-text"
+                >
+                  {(Object.keys(MATERIAL_FINISH_LABELS) as MaterialFinish[]).map((fk) => (
+                    <option key={fk} value={fk}>
+                      {MATERIAL_FINISH_LABELS[fk]}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+            <div className="grid grid-cols-8 gap-1">
+              {MATERIAL_COLOR_SWATCHES.map((sw) => {
+                const active = workspaceMaterial.colorHex.toUpperCase() === sw.hex;
+                return (
+                  <button
+                    key={sw.hex}
+                    type="button"
+                    title={sw.name}
+                    onClick={() => setWorkspaceMaterial({ colorHex: sw.hex })}
+                    className={`h-4 rounded border transition-transform ${
+                      active
+                        ? "border-accent ring-1 ring-accent scale-110"
+                        : "border-border/80 hover:scale-105"
+                    }`}
+                    style={{ backgroundColor: sw.hex }}
+                  />
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Malzeme Ebatı */}
+          <div className="space-y-1.5">
+            <div className="flex items-center gap-1">
+              <select
+                value={currentMaterialSizeId}
+                onChange={(e) => {
+                  if (e.target.value === "match_mat") {
+                    setWorkspaceMaterial({ widthMm: workWidthMm, heightMm: workHeightMm });
+                    return;
+                  }
+                  const found = MATERIAL_SIZE_PRESETS.find((p) => p.id === e.target.value);
+                  if (found) setWorkspaceMaterial({ widthMm: found.w, heightMm: found.h });
+                }}
+                className="flex-1 min-w-0 h-7 rounded-md bg-panel border border-border px-2 text-[11px] text-text"
+              >
+                <option value="match_mat">Mat ile Eşitle ({Math.round(workWidthMm)}×{Math.round(workHeightMm)})</option>
+                {MATERIAL_SIZE_PRESETS.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.label}
+                  </option>
+                ))}
+                {currentMaterialSizeId === "custom" && (
+                  <option value="custom">
+                    Özel ({Math.round(workspaceMaterial.widthMm)}×{Math.round(workspaceMaterial.heightMm)} mm)
+                  </option>
+                )}
+              </select>
+              <button
+                type="button"
+                title="Malzeme yönünü çevir (Yatay / Dikey)"
+                onClick={() =>
+                  setWorkspaceMaterial({
+                    widthMm: workspaceMaterial.heightMm,
+                    heightMm: workspaceMaterial.widthMm,
+                  })
+                }
+                className="h-7 w-7 shrink-0 rounded-md border border-border bg-panel hover:border-accent flex items-center justify-center text-muted hover:text-text"
+              >
+                <ArrowLeftRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <label className="space-y-0.5">
+                <span className="text-[10px] text-muted">Malzeme G (mm)</span>
+                <NumericInput
+                  min={10}
+                  max={2000}
+                  value={workspaceMaterial.widthMm}
+                  onChange={(v) => setWorkspaceMaterial({ widthMm: v })}
+                  className="w-full h-7 rounded-md bg-panel border border-border px-2 font-mono text-[11px] text-text"
+                />
+              </label>
+              <label className="space-y-0.5">
+                <span className="text-[10px] text-muted">Malzeme Y (mm)</span>
+                <NumericInput
+                  min={10}
+                  max={3000}
+                  value={workspaceMaterial.heightMm}
+                  onChange={(v) => setWorkspaceMaterial({ heightMm: v })}
+                  className="w-full h-7 rounded-md bg-panel border border-border px-2 font-mono text-[11px] text-text"
+                />
+              </label>
+            </div>
+          </div>
+
+          {/* Konum */}
+          <div className="space-y-1">
+            <div className="grid grid-cols-3 gap-1">
+              {(
+                [
+                  { id: "top_left", label: "Sol-Üst" },
+                  { id: "center", label: "Merkez" },
+                  { id: "custom", label: "Özel" },
+                ] as const
+              ).map((pos) => (
+                <button
+                  key={pos.id}
+                  type="button"
+                  onClick={() => setWorkspaceMaterial({ placement: pos.id })}
+                  className={`h-6 rounded border text-[10px] ${
+                    workspaceMaterial.placement === pos.id
+                      ? "border-accent bg-accent/15 text-accent font-medium"
+                      : "border-border bg-panel text-muted hover:text-text"
+                  }`}
+                >
+                  {pos.label}
+                </button>
+              ))}
+            </div>
+            {workspaceMaterial.placement === "custom" && (
+              <div className="grid grid-cols-2 gap-2">
+                <label className="space-y-0.5">
+                  <span className="text-[10px] text-muted">X (mm)</span>
+                  <NumericInput
+                    min={-1000}
+                    max={2000}
+                    value={workspaceMaterial.offsetXMm}
+                    onChange={(v) => setWorkspaceMaterial({ offsetXMm: v })}
+                    className="w-full h-6 rounded bg-panel border border-border px-1.5 font-mono text-[10px] text-text"
+                  />
+                </label>
+                <label className="space-y-0.5">
+                  <span className="text-[10px] text-muted">Y Üst (mm)</span>
+                  <NumericInput
+                    min={-1000}
+                    max={3000}
+                    value={workspaceMaterial.offsetYMm}
+                    onChange={(v) => setWorkspaceMaterial({ offsetYMm: v })}
+                    className="w-full h-6 rounded bg-panel border border-border px-1.5 font-mono text-[10px] text-text"
+                  />
+                </label>
+              </div>
+            )}
+          </div>
+
+          {/* Sınır taşma uyarısı */}
+          {workspaceMaterial.enabled && shapes.length > 0 && (
+            <div
+              className={`rounded-md px-2 py-1 text-[10px] font-medium border ${
+                matOverflow.outCount > 0
+                  ? "border-amber-500/60 bg-amber-500/10 text-amber-700"
+                  : "border-emerald-500/40 bg-emerald-500/10 text-emerald-700"
+              }`}
+            >
+              {matOverflow.outCount > 0
+                ? `${matOverflow.outCount} nesne malzeme sınırının dışına taşıyor.`
+                : "Tüm nesneler malzeme sınırları içinde."}
+            </div>
+          )}
+
+          {/* Malzeme Önizleme (Proof) */}
+          <button
+            type="button"
+            onClick={() => setMaterialPreviewMode(!materialPreviewMode)}
+            className={`w-full h-7 rounded-md font-semibold text-[11px] flex items-center justify-center gap-1.5 transition-colors ${
+              materialPreviewMode
+                ? "bg-accent text-white shadow-sm"
+                : "border border-accent/40 bg-panel hover:bg-accent/10 text-accent"
+            }`}
+          >
+            <Eye className="w-3.5 h-3.5" />
+            <span>{materialPreviewMode ? "Önizlemeden Çık" : "Malzeme Önizleme (Proof)"}</span>
+          </button>
+        </div>
+
         <div className="grid grid-cols-2 gap-1.5 pt-0.5">
           <button
             type="button"
@@ -265,14 +677,53 @@ export function CutCoreRightPanel() {
             </button>
             <button
               type="button"
-              disabled={!selectedImage.filePath}
               onClick={() => setEraseColorShapeId(selectedImage.id)}
-              className="h-7 rounded-md bg-panel border border-border hover:border-purple-500 text-[11px] text-purple-700 flex items-center justify-center gap-1 disabled:opacity-40"
-              title="Arka plan rengini tıklayarak sil (Sihirli Değnek)"
+              className="h-7 rounded-md bg-panel border border-border hover:border-purple-500 text-[11px] text-purple-700 flex items-center justify-center gap-1"
+              title="Arka planı temizle (Tek Tık AI / Sihirli Değnek / Silgi & Geri Getir Fırçası)"
             >
               <Eraser className="w-3.5 h-3.5" />
-              <span>Sil</span>
+              <span>AI / Sil</span>
             </button>
+          </div>
+
+          {/* Şekle Kırp (Vektör Maskeleme) */}
+          <div className="p-2.5 rounded-lg border border-border bg-panel/70 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10px] font-bold uppercase text-text">Şekle Kırp (Maske)</span>
+              <label className="flex items-center gap-1 text-[10px] text-muted cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={keepMaskCutLine}
+                  onChange={(e) => setKeepMaskCutLine(e.target.checked)}
+                  className="rounded accent-[var(--lc-accent)]"
+                />
+                <span>Kesim çizgisini koru</span>
+              </label>
+            </div>
+            {selectedVectorsForMask.length > 0 && (
+              <button
+                type="button"
+                disabled={busyMask}
+                onClick={() => void handleApplyMaskToImage(selectedImage)}
+                className="w-full h-7 rounded-md bg-accent hover:opacity-95 text-white text-[11px] font-semibold disabled:opacity-40"
+              >
+                {busyMask ? "Kırpılıyor..." : "Seçili Vektörle Kırp (Maske)"}
+              </button>
+            )}
+            <div className="grid grid-cols-5 gap-1">
+              {MASK_SHAPE_PRESETS.map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  disabled={busyMask}
+                  onClick={() => void handleApplyMaskToImage(selectedImage, preset.id)}
+                  className="h-7 rounded border border-border bg-bg hover:border-accent hover:text-accent text-[10px] text-text transition-colors disabled:opacity-40"
+                  title={`Görseli ${preset.label} şekline kırp`}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
           </div>
 
           <button

@@ -22,8 +22,8 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; img-src 'self' data: blob: asset: https://asset.localhost http://asset.localhost; style-src 'self' 'unsafe-inline'; script-src 'self'; worker-src 'self' blob:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost http://tauri.localhost https://tauri.localhost; font-src 'self' data:; media-src 'self' blob: mediastream:;",
-      "devCsp": "default-src 'self' http://localhost:1430 http://127.0.0.1:1430; img-src 'self' data: blob: asset: https://asset.localhost http://asset.localhost http://localhost:1430; style-src 'self' 'unsafe-inline' http://localhost:1430; script-src 'self' 'unsafe-inline' 'unsafe-eval' http://localhost:1430 http://127.0.0.1:1430; worker-src 'self' blob:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost ws://localhost:1430 http://localhost:1430 ws://127.0.0.1:1430 http://127.0.0.1:1430; font-src 'self' data: http://localhost:1430; media-src 'self' blob: mediastream:;"
+      "csp": "default-src 'self'; img-src 'self' data: blob: asset: https://asset.localhost http://asset.localhost; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval' blob:; worker-src 'self' blob:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost http://tauri.localhost https://tauri.localhost blob: https://staticimgly.com https://*.staticimgly.com; font-src 'self' data:; media-src 'self' blob: mediastream:;",
+      "devCsp": "default-src 'self' http://localhost:1430 http://127.0.0.1:1430; img-src 'self' data: blob: asset: https://asset.localhost http://asset.localhost http://localhost:1430; style-src 'self' 'unsafe-inline' http://localhost:1430; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: http://localhost:1430 http://127.0.0.1:1430; worker-src 'self' blob:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost ws://localhost:1430 http://localhost:1430 ws://127.0.0.1:1430 http://127.0.0.1:1430 blob: https://staticimgly.com https://*.staticimgly.com; font-src 'self' data: http://localhost:1430; media-src 'self' blob: mediastream:;"
     }
   },
   "bundle": {
