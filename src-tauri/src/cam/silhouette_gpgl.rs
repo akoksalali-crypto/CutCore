@@ -8,6 +8,8 @@ use super::vector_ops::{boolean_vector_ops, simplify_vector_paths};
 
 const SU_PER_MM: f64 = 20.0; // Silhouette native resolution: 1 SU = 0.05 mm
 const REGMARK_Y_ORIGIN_OFFSET_MM: f64 = 7.0; // CAMEO 5 Alpha canlı fotoğraf ölçümünde doğrulanan TB123 Y orijin ofseti
+const MATLESS_REGMARK_TOP_SEARCH_OFFSET_MM: f64 = 5.0; // TG0 (matsız) beslemede sensörün 5 mm aşağıda arama sapması
+const MATLESS_REGMARK_Y_CUT_OFFSET_MM: f64 = 15.0; // TG0 (matsız) kesimde +15 mm aşağı Y telafisi
 const ETX: u8 = 0x03;
 const MAX_GREEDY_PATHS: usize = 5000;
 
@@ -462,6 +464,17 @@ pub fn build_silhouette_job(req: &SilhouetteJobRequest) -> Result<SilhouetteBuil
             "Elektrostatik Mat (ES Mat) seçildi: statik tutma anahtarını cihaz panelinden açtığınızdan emin olun (0.5 mm kalınlığa kadar).".to_string(),
         );
     }
+    if req.mat_id == "none" {
+        if let Some(rm) = &req.regmarks {
+            let bottom_clearance = req.media_height_mm - (rm.top_mm + rm.length_mm);
+            if bottom_clearance < 50.0 {
+                warnings.push(format!(
+                    "Matsız beslemede alt kayıt işareti kağıt alt kenarına {:.1} mm uzaklıkta (< 50 mm): tarama sırasında kağıt silindirlerden kaçabilir. Kesim matı kullanın veya alt işaret payını ≥ 55 mm / Kompakt İşaretler yapın.",
+                    bottom_clearance.max(0.0)
+                ));
+            }
+        }
+    }
 
     let closed_overcut = req.closed_overcut_mm.clamp(0.0, 5.0);
     let line_overcut = req.line_overcut_mm.clamp(0.0, 2.0);
@@ -484,7 +497,12 @@ pub fn build_silhouette_job(req: &SilhouetteJobRequest) -> Result<SilhouetteBuil
         let w_su = (rm.width_mm.max(10.0) * SU_PER_MM).round() as i64;
         let l_su = (rm.length_mm.max(10.0) * SU_PER_MM).round() as i64;
         let left_su = (rm.left_mm.max(0.0) * SU_PER_MM).round() as i64;
-        let top_su = (rm.top_mm.max(0.0) * SU_PER_MM).round() as i64;
+        let search_top_mm = if req.mat_id == "none" {
+            (rm.top_mm - MATLESS_REGMARK_TOP_SEARCH_OFFSET_MM).max(0.0)
+        } else {
+            rm.top_mm.max(0.0)
+        };
+        let top_su = (search_top_mm * SU_PER_MM).round() as i64;
         let arm_su = (rm.mark_length_mm.unwrap_or(15.0).clamp(5.0, 40.0) * SU_PER_MM).round() as i64;
         let thick_su = (rm.mark_thickness_mm.unwrap_or(0.6).clamp(0.3, 2.0) * SU_PER_MM).round() as i64;
         push_cmd(&mut cmds, &mut raw, "TB50,0".to_string());
@@ -705,7 +723,15 @@ pub fn build_silhouette_job(req: &SilhouetteJobRequest) -> Result<SilhouetteBuil
                     }
                     let (cmd_feed_mm, cmd_right_mm) = if let Some(rm) = &req.regmarks {
                         // CAMEO 5 Alpha TB52,2 + TB123 sonrası Y orijin kaydırması (canlı kesimde doğrulandı)
-                        (page_y_mm - (rm.top_mm + REGMARK_Y_ORIGIN_OFFSET_MM), page_x_mm - rm.left_mm)
+                        let matless_y_comp = if req.mat_id == "none" {
+                            MATLESS_REGMARK_Y_CUT_OFFSET_MM
+                        } else {
+                            0.0
+                        };
+                        (
+                            page_y_mm - (rm.top_mm + REGMARK_Y_ORIGIN_OFFSET_MM) + matless_y_comp,
+                            page_x_mm - rm.left_mm,
+                        )
                     } else {
                         (page_y_mm, page_x_mm)
                     };
@@ -994,6 +1020,74 @@ mod tests {
     }
 
     #[test]
+    fn matless_regmark_applies_top_search_offset() {
+        let base_rm = Some(SilhouetteRegMarks {
+            left_mm: 12.0,
+            top_mm: 12.0,
+            width_mm: 186.0,
+            length_mm: 120.0,
+            auto_search: true,
+            quad: false,
+            mark_length_mm: None,
+            mark_thickness_mm: None,
+        });
+        let mat_job = build_silhouette_job(&SilhouetteJobRequest {
+            model_id: "silhouette-cameo-5-alpha".into(),
+            mat_id: "12x12".into(),
+            media_width_mm: 210.0,
+            media_height_mm: 297.0,
+            default_force: 10,
+            default_speed: 5,
+            cut_order: "roller".into(),
+            interior_first: true,
+            mirror_horizontal: false,
+            weld_on_cut: false,
+            closed_overcut_mm: 0.0,
+            line_overcut_mm: 0.0,
+            track_enhancing: false,
+            regmarks: base_rm.clone(),
+            print_cal: None,
+            shapes: vec![rect_shape("s1", "layer-cut", 20.0, 200.0, 30.0, 30.0)],
+            layers: vec![LayerConfig::default()],
+        })
+        .expect("mat job");
+        assert!(mat_job.preview_commands.iter().any(|c| c == "TB123,2400,3720,240,240"));
+
+        let matless_job = build_silhouette_job(&SilhouetteJobRequest {
+            model_id: "silhouette-cameo-5-alpha".into(),
+            mat_id: "none".into(),
+            media_width_mm: 210.0,
+            media_height_mm: 297.0,
+            default_force: 10,
+            default_speed: 5,
+            cut_order: "roller".into(),
+            interior_first: true,
+            mirror_horizontal: false,
+            weld_on_cut: false,
+            closed_overcut_mm: 0.0,
+            line_overcut_mm: 0.0,
+            track_enhancing: false,
+            regmarks: base_rm,
+            print_cal: None,
+            shapes: vec![rect_shape("s1", "layer-cut", 20.0, 200.0, 30.0, 30.0)],
+            layers: vec![LayerConfig::default()],
+        })
+        .expect("matless job");
+        assert!(matless_job.preview_commands.iter().any(|c| c == "TB123,2400,3720,140,240"));
+        let parse_first_move_feed = |cmds: &[String]| -> i64 {
+            cmds.iter()
+                .find(|c| c.starts_with('M') && *c != "M0,0")
+                .and_then(|c| c[1..].split(',').next())
+                .and_then(|s| s.parse::<i64>().ok())
+                .expect("first M move")
+        };
+        assert_eq!(
+            parse_first_move_feed(&matless_job.preview_commands),
+            parse_first_move_feed(&mat_job.preview_commands) + 300
+        );
+    }
+
+    #[test]
     fn mirror_is_refused_when_regmarks_are_active() {
         let res = build_silhouette_job(&SilhouetteJobRequest {
             model_id: "silhouette-cameo-5-alpha".into(),
@@ -1105,8 +1199,8 @@ mod tests {
         })))
         .expect("shifted");
         let first_m = |cmds: &[String]| cmds.iter().find(|c| c.starts_with('M')).unwrap().clone();
-        // Shape at (50, 50) on 210x297 -> page (50, 247); shifted by regmark origin (12, 12 + 7) -> (38, 228) mm = (4560, 760) SU
-        assert_eq!(first_m(&b.preview_commands), "M4560,760");
+        // Shape at (50, 50) on 210x297 -> page (50, 247); shifted by regmark origin (12, 12 + 7) + matless +15 mm -> (38, 243) mm = (4860, 760) SU
+        assert_eq!(first_m(&b.preview_commands), "M4860,760");
         assert_ne!(first_m(&b.preview_commands), first_m(&s.preview_commands));
         assert!(b.preview_commands.iter().any(|c| c == "TB51,300"));
         assert!(b.preview_commands.iter().any(|c| c == "TB53,12"));

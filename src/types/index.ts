@@ -327,6 +327,46 @@ export interface RulerGuide {
   posMm: number;
 }
 
+export interface CrosshairRuler {
+  id: string;
+  xMm: number;
+  yMm: number;
+}
+
+export interface LabelGridSettings {
+  enabled: boolean;
+  cellWidthMm: number;
+  cellHeightMm: number;
+  gapXMm: number;
+  gapYMm: number;
+  marginLeftMm: number;
+  marginTopMm: number;
+  marginRightMm: number;
+  marginBottomMm: number;
+  cornerRadiusMm: number;
+  safeMarginMm: number;
+  snapToCells: boolean;
+  disabledCells: string[];
+}
+
+export interface LabelGridPreset {
+  id: string;
+  name: string;
+  pageWidthMm: number;
+  pageHeightMm: number;
+  cellWidthMm: number;
+  cellHeightMm: number;
+  gapXMm: number;
+  gapYMm: number;
+  marginLeftMm: number;
+  marginTopMm: number;
+  marginRightMm: number;
+  marginBottomMm: number;
+  cornerRadiusMm: number;
+  safeMarginMm: number;
+  builtin?: boolean;
+}
+
 export interface SubLayerConfig {
   mode: LayerMode;
   speedMmMin: number;

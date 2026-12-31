@@ -1287,6 +1287,39 @@ fn open_data_folder() -> Result<String, String> {
 }
 
 #[tauri::command]
+fn open_file_in_system(path: String) -> Result<(), String> {
+    let target = std::path::Path::new(&path);
+    if !target.is_file() {
+        return Err(format!("Dosya bulunamadı: {path}"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("explorer.exe")
+            .arg(&path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Dosya açılamadı ({path}): {e}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| format!("Dosya açılamadı ({path}): {e}"))?;
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| format!("Dosya açılamadı ({path}): {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
 fn quit_app_confirmed(app: tauri::AppHandle) {
     tray::confirm_and_quit(&app);
 }
@@ -1398,6 +1431,7 @@ pub fn run() {
             set_autostart_enabled,
             sync_tray_status,
             open_data_folder,
+            open_file_in_system,
             quit_app_confirmed,
         ])
         .run(tauri::generate_context!())

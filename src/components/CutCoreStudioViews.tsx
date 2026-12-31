@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   CheckCircle2,
@@ -35,7 +35,10 @@ import { createShapeId, useAppStore } from "../store/useAppStore";
 import { errorToText, tauriApi, type SilhouetteJobProgress } from "../services/tauriApi";
 import { SilhouettePreviewCanvas } from "./SilhouettePreviewCanvas";
 import { NumericInput } from "./NumericInput";
-import { buildVectorShapeFromPolylines, shapeToWorldPolylines } from "../utils/cadGeometry";
+import { buildVectorShapeFromPolylines, getSelectionBounds, remapShapeBounds, shapeToWorldPolylines, translateShape } from "../utils/cadGeometry";
+import { assignDesignsToLabelCells, computeFitScaleForCell, computeLabelGridLayout, findNearestLabelCell, type LabelFillOrder } from "../utils/labelGrid";
+import { LabelGridPanel } from "./LabelGridPanel";
+import { resolveMaterialBoundsMm } from "../utils/workspaceMaterial";
 import {
   STICKER_CUT_MODE_LABELS,
   generateStickerContoursForImages,
@@ -111,17 +114,19 @@ interface VinylModalSnapshot {
   pageH: number;
   bleedMm: number;
   markInsetMm: number;
+  markBottomInsetMm?: number;
   markLengthMm: number;
   markThicknessMm: number;
   compactMarks: boolean;
   markStyle: "silhouette_3" | "four_corner";
   hideCutLinesOnPrint: boolean;
   pixelBleedEnabled: boolean;
-  placementMode: "center" | "top_left";
+  placementMode: "preserve" | "center" | "top_left";
   printOffsetX: number;
   printOffsetY: number;
   printShapeOffsets: Record<string, [number, number]>;
   selectedPrintShapeId: string | null;
+  selectedPrintShapeIds?: string[];
   cameoSyncedShapes: VectorShape[] | null;
   silMediaW: number;
   silMediaH: number;
@@ -226,10 +231,16 @@ export function CutCoreStudioViews() {
     activeLayerId,
     machineSettings,
     setMachineSettings,
+    workWidthMm,
+    workHeightMm,
+    workspaceMaterial,
     updateLayer,
     reorderLayer,
     addShapes,
     commitAtomicCanvasState,
+    labelGrid,
+    setLabelGrid,
+    toggleLabelGridCell,
     pushToast,
   } = useAppStore();
 
@@ -245,12 +256,26 @@ export function CutCoreStudioViews() {
       setTab("printcut");
     } else if (activeWorkspaceTab === "send") {
       setTab("cameo");
+      if (printPreview) {
+        setSilRegBox(printPreview.regmarkBoxMm);
+        setSilDryRun(null);
+      }
+      if (silMatId === "none" && Math.abs(silMediaW - 304.8) < 0.2 && Math.abs(silMediaH - 304.8) < 0.2) {
+        if (workspaceMaterial.enabled) {
+          const mb = resolveMaterialBoundsMm(workspaceMaterial, workWidthMm, workHeightMm);
+          setSilMediaW(Math.round(mb.width * 10) / 10);
+          setSilMediaH(Math.round(mb.height * 10) / 10);
+        } else {
+          setSilMediaW(pageW);
+          setSilMediaH(pageH);
+        }
+      }
     } else if (activeWorkspaceTab === "craft") {
       setTab((prev) =>
         prev === "tiling" || prev === "sketch" || prev === "rhinestone" ? prev : "tiling",
       );
     }
-  }, [activeWorkspaceTab]);
+  }, [activeWorkspaceTab]); // eslint-disable-line react-hooks/exhaustive-deps
   const [busy, setBusy] = useState(false);
 
   // Paftalama (Tiling) ayarları
@@ -274,12 +299,21 @@ export function CutCoreStudioViews() {
   const [pageH, setPageH] = useState(297);
   const [bleedMm, setBleedMm] = useState(0.5);
   const [markInsetMm, setMarkInsetMm] = useState(12);
+  const [markBottomInsetMm, setMarkBottomInsetMm] = useState(12);
   const [markLengthMm, setMarkLengthMm] = useState(15);
   const [markThicknessMm, setMarkThicknessMm] = useState(0.6);
   const [compactMarks, setCompactMarks] = useState(false);
   const [markStyle, setMarkStyle] = useState<"silhouette_3" | "four_corner">("four_corner");
   const [hideCutLinesOnPrint, setHideCutLinesOnPrint] = useState(true);
   const [pixelBleedEnabled, setPixelBleedEnabled] = useState(false);
+  const [autoOpenExportedPdf, setAutoOpenExportedPdf] = useState<boolean>(() => {
+    try {
+      const raw = localStorage.getItem("cutcore-printcut-auto-open-pdf");
+      return raw === null ? true : raw === "1";
+    } catch {
+      return true;
+    }
+  });
   const [printCalOpen, setPrintCalOpen] = useState(false);
   const [customPageSizes, setCustomPageSizes] = useState<CustomPageSize[]>(() => loadCustomPageSizes());
   const [savingPageName, setSavingPageName] = useState<string | null>(null);
@@ -323,11 +357,20 @@ export function CutCoreStudioViews() {
       placedMemberIds: string[];
     } | null;
   } | null>(null);
-  const [placementMode, setPlacementMode] = useState<"center" | "top_left">("center");
+  const [placementMode, setPlacementMode] = useState<"preserve" | "center" | "top_left">("preserve");
   const [printOffsetX, setPrintOffsetX] = useState(0);
   const [printOffsetY, setPrintOffsetY] = useState(0);
   const [printShapeOffsets, setPrintShapeOffsets] = useState<Record<string, [number, number]>>({});
-  const [selectedPrintShapeId, setSelectedPrintShapeId] = useState<string | null>(null);
+  const [editSkippedCells, setEditSkippedCells] = useState(false);
+  const [labelFillOrder, setLabelFillOrder] = useState<LabelFillOrder>("block");
+  const [selectedPrintShapeIds, setSelectedPrintShapeIds] = useState<string[]>([]);
+  const selectedPrintShapeId =
+    selectedPrintShapeIds.length > 0 ? selectedPrintShapeIds[selectedPrintShapeIds.length - 1] : null;
+  const setSelectedPrintShapeId = useCallback((id: string | null) => {
+    setSelectedPrintShapeIds(id ? [id] : []);
+  }, []);
+  const [printMarquee, setPrintMarquee] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
+  const printMarqueeRef = useRef<{ x1: number; y1: number; x2: number; y2: number; additive: boolean } | null>(null);
   const [printRotateDeg, setPrintRotateDeg] = useState(90);
   const [printZoom, setPrintZoom] = useState(1);
   const [printPan, setPrintPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
@@ -352,6 +395,8 @@ export function CutCoreStudioViews() {
     maxDx: number;
     minDy: number;
     maxDy: number;
+    groupCenterX: number;
+    groupCenterY: number;
     altDuplicate?: boolean;
   } | null>(null);
   const printZoomRef = useRef(1);
@@ -359,6 +404,8 @@ export function CutCoreStudioViews() {
   const [printPreview, setPrintPreview] = useState<
     Awaited<ReturnType<typeof tauriApi.generatePrintCutSheet>> | null
   >(null);
+  const printPreviewRef = useRef<typeof printPreview>(null);
+  printPreviewRef.current = printPreview;
   const [cameoSyncedShapes, setCameoSyncedShapes] = useState<VectorShape[] | null>(null);
   const [liveDragGroupIds, setLiveDragGroupIds] = useState<Set<string>>(new Set());
   const [history, setHistory] = useState<VinylHistoryState<VinylModalSnapshot>>(() =>
@@ -382,11 +429,14 @@ export function CutCoreStudioViews() {
   const nudgeBeforeSnapshotRef = useRef<VinylModalSnapshot | null>(null);
   const selectedPrintShapeIdRef = useRef<string | null>(null);
   selectedPrintShapeIdRef.current = selectedPrintShapeId;
+  const selectedPrintShapeIdsRef = useRef<string[]>([]);
+  selectedPrintShapeIdsRef.current = selectedPrintShapeIds;
   const committedPageParamsRef = useRef({
     pageW: 210,
     pageH: 297,
     bleedMm: 0.5,
     markInsetMm: 12,
+    markBottomInsetMm: 12,
     markLengthMm: 15,
     markThicknessMm: 0.6,
   });
@@ -489,6 +539,7 @@ export function CutCoreStudioViews() {
       pageH,
       bleedMm,
       markInsetMm,
+    markBottomInsetMm,
       markLengthMm,
       markThicknessMm,
     };
@@ -525,6 +576,12 @@ export function CutCoreStudioViews() {
       const k = e.key.toLowerCase();
 
       if (tab === "printcut") {
+        if (isMod && e.shiftKey && k === "l") {
+          e.preventDefault();
+          e.stopPropagation();
+          setLabelGrid({ enabled: !useAppStore.getState().labelGrid.enabled });
+          return;
+        }
         // Ok tuşları: Shift+←/→=±5° (Ctrl+Shift+←/→=±1°); taşıma: Ctrl/Alt=0.2 mm, Shift+↑/↓=5 mm, düz=1 mm
         if (
           e.key === "ArrowUp" ||
@@ -545,6 +602,23 @@ export function CutCoreStudioViews() {
             const dy = e.key === "ArrowDown" ? step : e.key === "ArrowUp" ? -step : 0;
             nudgeSelectedPrintShapeRef.current(dx, dy);
           }
+          return;
+        }
+        if (isMod && k === "a") {
+          const pv = printPreviewRef.current;
+          if (!pv) return;
+          e.preventDefault();
+          e.stopPropagation();
+          const seenGroups = new Set<string>();
+          const reps: string[] = [];
+          for (const item of [...pv.placedImages, ...pv.placedShapes]) {
+            const gk = item.groupId ? `g:${item.groupId}` : `s:${item.shapeId}`;
+            if (!seenGroups.has(gk)) {
+              seenGroups.add(gk);
+              reps.push(item.shapeId);
+            }
+          }
+          setSelectedPrintShapeIds(reps);
           return;
         }
         if (isMod && k === "d") {
@@ -588,10 +662,10 @@ export function CutCoreStudioViews() {
             e.preventDefault();
             e.stopPropagation();
             alignSelectedPrintShapeRef.current();
-          } else if (e.key === "Escape" && selectedPrintShapeIdRef.current) {
+          } else if (e.key === "Escape" && selectedPrintShapeIdsRef.current.length > 0) {
             e.preventDefault();
             e.stopPropagation();
-            setSelectedPrintShapeId(null);
+            setSelectedPrintShapeIds([]);
           } else if (e.key === "+" || e.key === "=" || e.code === "NumpadAdd") {
             e.preventDefault();
             e.stopPropagation();
@@ -669,6 +743,7 @@ export function CutCoreStudioViews() {
     pageH,
     bleedMm,
     markInsetMm,
+    markBottomInsetMm,
     markLengthMm,
     markThicknessMm,
     compactMarks,
@@ -797,8 +872,17 @@ export function CutCoreStudioViews() {
       const mmPerPxY = printPreview.pageHeightMm / rect.height;
       const rawDx = (e.clientX - drag.startClientX) * mmPerPxX;
       const rawDy = (e.clientY - drag.startClientY) * mmPerPxY;
-      const dx = Math.max(drag.minDx, Math.min(drag.maxDx, rawDx));
-      const dy = Math.max(drag.minDy, Math.min(drag.maxDy, rawDy));
+      let dx = Math.max(drag.minDx, Math.min(drag.maxDx, rawDx));
+      let dy = Math.max(drag.minDy, Math.min(drag.maxDy, rawDy));
+      if (labelGrid.enabled && labelGrid.snapToCells && !e.altKey) {
+        const snapLayout = computeLabelGridLayout(printPreview.pageWidthMm, printPreview.pageHeightMm, labelGrid);
+        const snapTol = Math.min(6, Math.min(labelGrid.cellWidthMm, labelGrid.cellHeightMm) * 0.25);
+        const nearest = findNearestLabelCell(drag.groupCenterX + dx, drag.groupCenterY + dy, snapLayout, snapTol);
+        if (nearest) {
+          dx = Math.max(drag.minDx, Math.min(drag.maxDx, nearest.cxMm - drag.groupCenterX));
+          dy = Math.max(drag.minDy, Math.min(drag.maxDy, nearest.cyMm - drag.groupCenterY));
+        }
+      }
       drag.liveDx = dx;
       drag.liveDy = dy;
       setLiveDragDelta({ shapeId: drag.shapeId, dx, dy });
@@ -836,7 +920,138 @@ export function CutCoreStudioViews() {
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
     };
-  }, [liveDragDelta !== null, printPreview, printShapeOffsets]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [liveDragDelta !== null, printPreview, printShapeOffsets, labelGrid]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!printMarquee) return;
+    const toSvgMm = (clientX: number, clientY: number) => {
+      const svgEl = printSvgRef.current;
+      const pv = printPreviewRef.current;
+      if (!svgEl || !pv) return null;
+      const rect = svgEl.getBoundingClientRect();
+      if (rect.width < 1 || rect.height < 1) return null;
+      return {
+        x: ((clientX - rect.left) / rect.width) * pv.pageWidthMm,
+        y: ((clientY - rect.top) / rect.height) * pv.pageHeightMm,
+      };
+    };
+    const onMove = (e: MouseEvent) => {
+      const m = printMarqueeRef.current;
+      const pt = toSvgMm(e.clientX, e.clientY);
+      if (!m || !pt) return;
+      m.x2 = pt.x;
+      m.y2 = pt.y;
+      setPrintMarquee({ x1: m.x1, y1: m.y1, x2: pt.x, y2: pt.y });
+    };
+    const onUp = () => {
+      const m = printMarqueeRef.current;
+      printMarqueeRef.current = null;
+      setPrintMarquee(null);
+      const pv = printPreviewRef.current;
+      if (!m || !pv) return;
+      const minX = Math.min(m.x1, m.x2);
+      const maxX = Math.max(m.x1, m.x2);
+      const minY = Math.min(m.y1, m.y2);
+      const maxY = Math.max(m.y1, m.y2);
+      if (maxX - minX < 1 && maxY - minY < 1) {
+        if (!m.additive) setSelectedPrintShapeIds([]);
+        return;
+      }
+      const seenGroups = new Set<string>();
+      const hits: string[] = [];
+      for (const item of [...pv.placedImages, ...pv.placedShapes]) {
+        const [bx, by, bw, bh] = item.boundsMm;
+        const intersects = bx < maxX && bx + bw > minX && by < maxY && by + bh > minY;
+        if (!intersects) continue;
+        const gk = item.groupId ? `g:${item.groupId}` : `s:${item.shapeId}`;
+        if (!seenGroups.has(gk)) {
+          seenGroups.add(gk);
+          hits.push(item.shapeId);
+        }
+      }
+      if (m.additive && selectedPrintShapeIdsRef.current.length > 0) {
+        const next = new Set(selectedPrintShapeIdsRef.current);
+        for (const id of hits) next.add(id);
+        setSelectedPrintShapeIds(Array.from(next));
+      } else {
+        setSelectedPrintShapeIds(hits);
+      }
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+  }, [printMarquee !== null]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const selectedPrintMemberSet = useMemo(() => {
+    const out = new Set<string>();
+    if (!printPreview || selectedPrintShapeIds.length === 0) return out;
+    const allItems = [...printPreview.placedImages, ...printPreview.placedShapes];
+    const selectedGroups = new Set<string>();
+    for (const id of selectedPrintShapeIds) {
+      out.add(id);
+      const hit = allItems.find((x) => x.shapeId === id);
+      if (hit?.groupId) selectedGroups.add(hit.groupId);
+    }
+    if (selectedGroups.size > 0) {
+      for (const item of allItems) {
+        if (item.groupId && selectedGroups.has(item.groupId)) {
+          out.add(item.shapeId);
+        }
+      }
+    }
+    return out;
+  }, [printPreview, selectedPrintShapeIds]);
+
+  const selectedPrintDesignCount = useMemo(() => {
+    if (selectedPrintShapeIds.length <= 1) return selectedPrintShapeIds.length;
+    const allItems = printPreview ? [...printPreview.placedImages, ...printPreview.placedShapes] : [];
+    const groupKeys = new Set<string>();
+    for (const id of selectedPrintShapeIds) {
+      const hit = allItems.find((x) => x.shapeId === id);
+      const sh = hit ?? shapes.find((s) => s.id === id);
+      groupKeys.add(sh?.groupId ? `g:${sh.groupId}` : `s:${id}`);
+    }
+    return groupKeys.size;
+  }, [selectedPrintShapeIds, printPreview, shapes]);
+
+  const designSheetOrigin = useMemo(() => {
+    if (workspaceMaterial.enabled) {
+      const mb = resolveMaterialBoundsMm(workspaceMaterial, workWidthMm, workHeightMm);
+      return { xMm: mb.minX, topYMm: mb.maxY };
+    }
+    return { xMm: 0, topYMm: workHeightMm };
+  }, [workspaceMaterial, workWidthMm, workHeightMm]);
+
+  const printLabelLayout = useMemo(
+    () =>
+      computeLabelGridLayout(
+        printPreview?.pageWidthMm ?? pageW,
+        printPreview?.pageHeightMm ?? pageH,
+        labelGrid,
+      ),
+    [printPreview?.pageWidthMm, printPreview?.pageHeightMm, pageW, pageH, labelGrid],
+  );
+
+  const labelMarkOverlapWarning = useMemo(() => {
+    if (!labelGrid.enabled || !printPreview || printPreview.forbiddenZonesMm.length === 0) return null;
+    let overlapCount = 0;
+    for (const cell of printLabelLayout.cells) {
+      if (cell.disabled) continue;
+      const hits = printPreview.forbiddenZonesMm.some(
+        ([zx, zy, zw, zh]) =>
+          cell.xMm < zx + zw &&
+          cell.xMm + cell.widthMm > zx &&
+          cell.yMm < zy + zh &&
+          cell.yMm + cell.heightMm > zy,
+      );
+      if (hits) overlapCount += 1;
+    }
+    if (overlapCount === 0) return null;
+    return `${overlapCount} aktif etiket hücresi kayıt işareti yasak bölgesiyle çakışıyor.`;
+  }, [labelGrid.enabled, printPreview, printLabelLayout]);
 
   if (!vinylProductionModalOpen) return null;
 
@@ -853,12 +1068,13 @@ export function CutCoreStudioViews() {
     pageWidthMm?: number;
     pageHeightMm?: number;
     markInsetMm?: number;
+    markBottomInsetMm?: number;
     markLengthMm?: number;
     markThicknessMm?: number;
     compactMarks?: boolean;
     markStyle?: "silhouette_3" | "four_corner";
     bleedMm?: number;
-    placementMode?: "center" | "top_left";
+    placementMode?: "preserve" | "center" | "top_left";
     offsetXMm?: number;
     offsetYMm?: number;
     shapeOffsets?: Record<string, [number, number]>;
@@ -868,6 +1084,7 @@ export function CutCoreStudioViews() {
     pageWidthMm: Math.max(50, overrides?.pageWidthMm ?? pageW),
     pageHeightMm: Math.max(50, overrides?.pageHeightMm ?? pageH),
     markInsetMm: Math.max(2, overrides?.markInsetMm ?? markInsetMm),
+    markBottomInsetMm: Math.max(2, overrides?.markBottomInsetMm ?? markBottomInsetMm),
     markLengthMm: Math.max(3, overrides?.markLengthMm ?? markLengthMm),
     markThicknessMm: Math.max(0.2, overrides?.markThicknessMm ?? markThicknessMm),
     compactMarks: overrides?.compactMarks ?? compactMarks,
@@ -877,6 +1094,8 @@ export function CutCoreStudioViews() {
     offsetXMm: overrides?.offsetXMm ?? printOffsetX,
     offsetYMm: overrides?.offsetYMm ?? printOffsetY,
     shapeOffsets: overrides?.shapeOffsets ?? printShapeOffsets,
+    sheetOriginXMm: designSheetOrigin.xMm,
+    sheetOriginTopYMm: designSheetOrigin.topYMm,
     hideCutLinesOnPrint: overrides?.hideCutLinesOnPrint ?? hideCutLinesOnPrint,
     pixelBleedEnabled: overrides?.pixelBleedEnabled ?? pixelBleedEnabled,
     shapes,
@@ -887,12 +1106,13 @@ export function CutCoreStudioViews() {
     pageWidthMm?: number;
     pageHeightMm?: number;
     markInsetMm?: number;
+    markBottomInsetMm?: number;
     markLengthMm?: number;
     markThicknessMm?: number;
     compactMarks?: boolean;
     markStyle?: "silhouette_3" | "four_corner";
     bleedMm?: number;
-    placementMode?: "center" | "top_left";
+    placementMode?: "preserve" | "center" | "top_left";
     offsetXMm?: number;
     offsetYMm?: number;
     shapeOffsets?: Record<string, [number, number]>;
@@ -920,6 +1140,7 @@ export function CutCoreStudioViews() {
       });
       if (reqId === printReqIdRef.current) {
         setPrintPreview(out);
+        setSilRegBox(out.regmarkBoxMm);
       }
     } catch (err) {
       if (reqId === printReqIdRef.current && !isBg) {
@@ -946,6 +1167,7 @@ export function CutCoreStudioViews() {
     pageH,
     bleedMm,
     markInsetMm,
+    markBottomInsetMm,
     markLengthMm,
     markThicknessMm,
     compactMarks,
@@ -957,6 +1179,7 @@ export function CutCoreStudioViews() {
     printOffsetY,
     printShapeOffsets: cloneShapeOffsets(printShapeOffsets),
     selectedPrintShapeId,
+    selectedPrintShapeIds: [...selectedPrintShapeIds],
     cameoSyncedShapes,
     silMediaW,
     silMediaH,
@@ -1000,6 +1223,7 @@ export function CutCoreStudioViews() {
     setPageH(snap.pageH);
     setBleedMm(snap.bleedMm);
     setMarkInsetMm(snap.markInsetMm);
+    setMarkBottomInsetMm(snap.markBottomInsetMm ?? snap.markInsetMm);
     setMarkLengthMm(snap.markLengthMm);
     setMarkThicknessMm(snap.markThicknessMm);
     setCompactMarks(snap.compactMarks);
@@ -1010,7 +1234,13 @@ export function CutCoreStudioViews() {
     setPrintOffsetX(snap.printOffsetX);
     setPrintOffsetY(snap.printOffsetY);
     setPrintShapeOffsets(cloneShapeOffsets(snap.printShapeOffsets));
-    setSelectedPrintShapeId(snap.selectedPrintShapeId);
+    setSelectedPrintShapeIds(
+      snap.selectedPrintShapeIds && snap.selectedPrintShapeIds.length > 0
+        ? [...snap.selectedPrintShapeIds]
+        : snap.selectedPrintShapeId
+          ? [snap.selectedPrintShapeId]
+          : [],
+    );
     setCameoSyncedShapes(snap.cameoSyncedShapes);
     setSilMediaW(snap.silMediaW);
     setSilMediaH(snap.silMediaH);
@@ -1024,6 +1254,7 @@ export function CutCoreStudioViews() {
       pageH: snap.pageH,
       bleedMm: snap.bleedMm,
       markInsetMm: snap.markInsetMm,
+      markBottomInsetMm: snap.markBottomInsetMm ?? snap.markInsetMm,
       markLengthMm: snap.markLengthMm,
       markThicknessMm: snap.markThicknessMm,
     };
@@ -1034,6 +1265,7 @@ export function CutCoreStudioViews() {
         pageHeightMm: snap.pageH,
         bleedMm: snap.bleedMm,
         markInsetMm: snap.markInsetMm,
+        markBottomInsetMm: snap.markBottomInsetMm ?? snap.markInsetMm,
         markLengthMm: snap.markLengthMm,
         markThicknessMm: snap.markThicknessMm,
         compactMarks: snap.compactMarks,
@@ -1112,6 +1344,7 @@ export function CutCoreStudioViews() {
       pageH: number;
       bleedMm: number;
       markInsetMm: number;
+      markBottomInsetMm: number;
       markLengthMm: number;
       markThicknessMm: number;
     }>,
@@ -1122,6 +1355,7 @@ export function CutCoreStudioViews() {
       pageH: patch?.pageH ?? pageH,
       bleedMm: patch?.bleedMm ?? bleedMm,
       markInsetMm: patch?.markInsetMm ?? markInsetMm,
+      markBottomInsetMm: patch?.markBottomInsetMm ?? markBottomInsetMm,
       markLengthMm: patch?.markLengthMm ?? markLengthMm,
       markThicknessMm: patch?.markThicknessMm ?? markThicknessMm,
     };
@@ -1130,6 +1364,7 @@ export function CutCoreStudioViews() {
       prev.pageH === next.pageH &&
       prev.bleedMm === next.bleedMm &&
       prev.markInsetMm === next.markInsetMm &&
+      prev.markBottomInsetMm === next.markBottomInsetMm &&
       prev.markLengthMm === next.markLengthMm &&
       prev.markThicknessMm === next.markThicknessMm
     ) {
@@ -1146,17 +1381,28 @@ export function CutCoreStudioViews() {
     const after = captureSnapshot({ printShapeOffsets: nextOffsets });
     recordHistory("Parça taşıma", before, after, false);
   };
+  const expandPrintAnchorIdsToShapes = (anchorIds: string[], allShapes: CanvasShape[]) => {
+    const groupIds = new Set<string>();
+    const directIds = new Set<string>();
+    for (const id of anchorIds) {
+      const sh = allShapes.find((s) => s.id === id);
+      if (!sh) continue;
+      if (sh.groupId) groupIds.add(sh.groupId);
+      else directIds.add(sh.id);
+    }
+    return allShapes.filter(
+      (s) => directIds.has(s.id) || (s.groupId ? groupIds.has(s.groupId) : false),
+    );
+  };
+
   const handleDeleteSelectedPrintShape = () => {
-    if (busy || !selectedPrintShapeId) return;
+    if (busy || selectedPrintShapeIds.length === 0) return;
     const store = useAppStore.getState();
-    const targetShape = store.shapes.find((s) => s.id === selectedPrintShapeId);
-    if (!targetShape) {
-      setSelectedPrintShapeId(null);
+    const candidateShapes = expandPrintAnchorIdsToShapes(selectedPrintShapeIds, store.shapes);
+    if (candidateShapes.length === 0) {
+      setSelectedPrintShapeIds([]);
       return;
     }
-    const candidateShapes = targetShape.groupId
-      ? store.shapes.filter((s) => s.groupId === targetShape.groupId)
-      : [targetShape];
     const unlockedIds = candidateShapes.filter((s) => !s.locked).map((s) => s.id);
     if (unlockedIds.length === 0) {
       pushToast("warning", "Seçili parça kilitli; silmek için kilidi açın (Ctrl+L).");
@@ -1173,11 +1419,12 @@ export function CutCoreStudioViews() {
     const after = captureSnapshot({
       printShapeOffsets: nextOffsets,
       selectedPrintShapeId: null,
+      selectedPrintShapeIds: [],
       cameoSyncedShapes: null,
     });
     recordHistory("Seçili parçayı sil", before, after, true);
     setPrintShapeOffsets(nextOffsets);
-    setSelectedPrintShapeId(null);
+    setSelectedPrintShapeIds([]);
     setCameoSyncedShapes(null);
     if (fresh.shapes.length === 0) {
       setPrintPreview(null);
@@ -1189,21 +1436,18 @@ export function CutCoreStudioViews() {
         background: true,
       });
     }
-    pushToast("info", unlockedIds.length > 1 ? `Seçili grup silindi (${unlockedIds.length} nesne).` : "Seçili parça silindi.");
+    pushToast("info", unlockedIds.length > 1 ? `Seçili parçalar silindi (${unlockedIds.length} nesne).` : "Seçili parça silindi.");
   };
 
   const handleRotateSelectedPrintShape = (degCCW: number) => {
-    if (busy || !selectedPrintShapeId) return;
+    if (busy || selectedPrintShapeIds.length === 0) return;
     if (!Number.isFinite(degCCW) || Math.abs(degCCW) < 1e-4) return;
     const store = useAppStore.getState();
-    const targetShape = store.shapes.find((s) => s.id === selectedPrintShapeId);
-    if (!targetShape) {
-      setSelectedPrintShapeId(null);
+    const candidateShapes = expandPrintAnchorIdsToShapes(selectedPrintShapeIds, store.shapes);
+    if (candidateShapes.length === 0) {
+      setSelectedPrintShapeIds([]);
       return;
     }
-    const candidateShapes = targetShape.groupId
-      ? store.shapes.filter((s) => s.groupId === targetShape.groupId)
-      : [targetShape];
     const unlockedIds = candidateShapes.filter((s) => !s.locked).map((s) => s.id);
     if (unlockedIds.length === 0) {
       pushToast("warning", "Seçili parça kilitli; döndürmek için kilidi açın (Ctrl+L).");
@@ -1224,18 +1468,27 @@ export function CutCoreStudioViews() {
     });
   };
 
-  const getSelectedPrintGroupBounds = (targetId: string) => {
-    if (!printPreview) return null;
-    const hitImg = printPreview.placedImages.find((x) => x.shapeId === targetId);
-    const hitShape = printPreview.placedShapes.find((x) => x.shapeId === targetId);
-    const hit = hitImg ?? hitShape;
-    if (!hit) return null;
-    const members = hit.groupId
-      ? [
-        ...printPreview.placedImages.filter((x) => x.groupId === hit.groupId),
-        ...printPreview.placedShapes.filter((x) => x.groupId === hit.groupId),
-      ]
-      : [hit];
+  const getSelectedPrintSelectionBounds = (anchorIds: string[]) => {
+    if (!printPreview || anchorIds.length === 0) return null;
+    const allItems = [...printPreview.placedImages, ...printPreview.placedShapes];
+    const selectedGroups = new Set<string>();
+    const directIds = new Set<string>();
+    const groupKeys = new Set<string>();
+    for (const id of anchorIds) {
+      const hit = allItems.find((x) => x.shapeId === id);
+      if (!hit) continue;
+      if (hit.groupId) {
+        selectedGroups.add(hit.groupId);
+        groupKeys.add(`g:${hit.groupId}`);
+      } else {
+        directIds.add(hit.shapeId);
+        groupKeys.add(`s:${hit.shapeId}`);
+      }
+    }
+    const members = allItems.filter(
+      (x) => directIds.has(x.shapeId) || (x.groupId ? selectedGroups.has(x.groupId) : false),
+    );
+    if (members.length === 0) return null;
     let gMinX = Infinity;
     let gMinY = Infinity;
     let gMaxX = -Infinity;
@@ -1249,6 +1502,7 @@ export function CutCoreStudioViews() {
     return {
       members,
       memberIds: members.map((m) => m.shapeId),
+      groupCount: groupKeys.size,
       minX: gMinX,
       minY: gMinY,
       maxX: gMaxX,
@@ -1258,11 +1512,17 @@ export function CutCoreStudioViews() {
     };
   };
 
+  const getSelectedPrintGroupBounds = (targetId: string) =>
+    getSelectedPrintSelectionBounds([targetId]);
+
   const handleNudgeSelectedPrintShape = (dxMm: number, dyMm: number) => {
-    if (busy || !selectedPrintShapeId || !printPreview) return;
-    const grp = getSelectedPrintGroupBounds(selectedPrintShapeId);
+    if (busy || selectedPrintShapeIds.length === 0 || !printPreview) return;
+    const grp = getSelectedPrintSelectionBounds(selectedPrintShapeIds);
     if (!grp) return;
-    const [sx, sy, sw, sh] = printPreview.safeAreaMm;
+    const [sx, sy, sw, sh] =
+      placementMode === "preserve"
+        ? [0, 0, printPreview.pageWidthMm, printPreview.pageHeightMm]
+        : printPreview.safeAreaMm;
     const clampedDx = Math.max(sx - grp.minX, Math.min(sx + sw - grp.maxX, dxMm));
     const clampedDy = Math.max(sy - grp.minY, Math.min(sy + sh - grp.maxY, dyMm));
     if (Math.abs(clampedDx) < 1e-4 && Math.abs(clampedDy) < 1e-4) return;
@@ -1296,17 +1556,27 @@ export function CutCoreStudioViews() {
   };
 
   const handleDuplicateSelectedPrintShape = (deltaOverride?: { dxSvgMm: number; dySvgMm: number }) => {
-    if (busy || !selectedPrintShapeId) return;
+    if (busy || selectedPrintShapeIds.length === 0) return;
     const store = useAppStore.getState();
-    const cloned = clonePrintCutGroupShapes(store.shapes, selectedPrintShapeId, createShapeId);
-    if (!cloned) {
-      setSelectedPrintShapeId(null);
+    const seenGroups = new Set<string>();
+    const seedIds: string[] = [];
+    for (const id of selectedPrintShapeIds) {
+      const sh = store.shapes.find((s) => s.id === id);
+      if (!sh) continue;
+      const gk = sh.groupId ? `g:${sh.groupId}` : `s:${sh.id}`;
+      if (!seenGroups.has(gk)) {
+        seenGroups.add(gk);
+        seedIds.push(id);
+      }
+    }
+    if (seedIds.length === 0) {
+      setSelectedPrintShapeIds([]);
       return;
     }
 
     let shiftX = 6;
     let shiftY = 0;
-    const grp = getSelectedPrintGroupBounds(selectedPrintShapeId);
+    const grp = getSelectedPrintSelectionBounds(selectedPrintShapeIds);
     if (printPreview && grp) {
       const [sx, sy, sw, sh] = printPreview.safeAreaMm;
       if (deltaOverride) {
@@ -1333,44 +1603,56 @@ export function CutCoreStudioViews() {
 
     const before = captureSnapshot();
     const nextOffsets = cloneShapeOffsets(printShapeOffsets);
-    for (const [srcId, cloneId] of Object.entries(cloned.sourceToCloneId)) {
-      const origOff = printShapeOffsets[srcId] ?? [0, 0];
-      nextOffsets[cloneId] = [
-        Math.round((origOff[0] + shiftX) * 100) / 100,
-        Math.round((origOff[1] + shiftY) * 100) / 100,
-      ];
+    let curShapes = store.shapes;
+    const newPrimaryIds: string[] = [];
+    let totalCloned = 0;
+    for (const seedId of seedIds) {
+      const cloned = clonePrintCutGroupShapes(curShapes, seedId, createShapeId);
+      if (!cloned) continue;
+      curShapes = cloned.nextShapes;
+      newPrimaryIds.push(cloned.primaryCloneId);
+      totalCloned += cloned.clonedMembers.length;
+      for (const [srcId, cloneId] of Object.entries(cloned.sourceToCloneId)) {
+        const origOff = printShapeOffsets[srcId] ?? [0, 0];
+        nextOffsets[cloneId] = [
+          Math.round((origOff[0] + shiftX) * 100) / 100,
+          Math.round((origOff[1] + shiftY) * 100) / 100,
+        ];
+      }
+    }
+    if (newPrimaryIds.length === 0) {
+      setSelectedPrintShapeIds([]);
+      return;
     }
 
-    commitAtomicCanvasState(cloned.nextShapes, store.layers, [cloned.primaryCloneId]);
+    commitAtomicCanvasState(curShapes, store.layers, newPrimaryIds);
     const after = captureSnapshot({
       printShapeOffsets: nextOffsets,
-      selectedPrintShapeId: cloned.primaryCloneId,
+      selectedPrintShapeId: newPrimaryIds[newPrimaryIds.length - 1],
+      selectedPrintShapeIds: newPrimaryIds,
       cameoSyncedShapes: null,
     });
     recordHistory("Parçayı çoğalt", before, after, true);
     setPrintShapeOffsets(nextOffsets);
-    setSelectedPrintShapeId(cloned.primaryCloneId);
+    setSelectedPrintShapeIds(newPrimaryIds);
     setCameoSyncedShapes(null);
     void refreshPrintCut({
       shapeOffsets: nextOffsets,
-      shapesOverride: cloned.nextShapes,
+      shapesOverride: curShapes,
       layersOverride: store.layers,
       background: true,
     });
-    pushToast("info", cloned.clonedMembers.length > 1 ? `Grup çoğaltıldı (${cloned.clonedMembers.length} nesne).` : "Parça çoğaltıldı.");
+    pushToast("info", newPrimaryIds.length > 1 ? `${newPrimaryIds.length} grup çoğaltıldı (${totalCloned} nesne).` : totalCloned > 1 ? `Grup çoğaltıldı (${totalCloned} nesne).` : "Parça çoğaltıldı.");
   };
 
   const handleMirrorSelectedPrintShape = (axis: "h" | "v") => {
-    if (busy || !selectedPrintShapeId) return;
+    if (busy || selectedPrintShapeIds.length === 0) return;
     const store = useAppStore.getState();
-    const targetShape = store.shapes.find((s) => s.id === selectedPrintShapeId);
-    if (!targetShape) {
-      setSelectedPrintShapeId(null);
+    const candidateShapes = expandPrintAnchorIdsToShapes(selectedPrintShapeIds, store.shapes);
+    if (candidateShapes.length === 0) {
+      setSelectedPrintShapeIds([]);
       return;
     }
-    const candidateShapes = targetShape.groupId
-      ? store.shapes.filter((s) => s.groupId === targetShape.groupId)
-      : [targetShape];
     const unlockedIds = candidateShapes.filter((s) => !s.locked).map((s) => s.id);
     if (unlockedIds.length === 0) {
       pushToast("warning", "Seçili parça kilitli; aynalamak için kilidi açın (Ctrl+L).");
@@ -1402,8 +1684,8 @@ export function CutCoreStudioViews() {
   };
 
   const handleAlignSelectedPrintShape = () => {
-    if (busy || !selectedPrintShapeId || !printPreview) return;
-    const grp = getSelectedPrintGroupBounds(selectedPrintShapeId);
+    if (busy || selectedPrintShapeIds.length === 0 || !printPreview) return;
+    const grp = getSelectedPrintSelectionBounds(selectedPrintShapeIds);
     if (!grp) return;
     const [sx, sy, sw, sh] = printPreview.safeAreaMm;
     const targetCenterX = sx + (sw - grp.width) / 2;
@@ -1429,6 +1711,230 @@ export function CutCoreStudioViews() {
     recordHistory(isNearCenter ? "Parçayı sol-üste hizala" : "Parçayı ortala", before, after, false);
     setPrintShapeOffsets(nextOffsets);
     void refreshPrintCut({ shapeOffsets: nextOffsets, background: true });
+  };
+
+  const handlePrintCenterInCell = () => {
+    if (busy || !selectedPrintShapeId || !printPreview) return;
+    const grp = getSelectedPrintGroupBounds(selectedPrintShapeId);
+    if (!grp) return;
+    const gCx = grp.minX + grp.width * 0.5;
+    const gCy = grp.minY + grp.height * 0.5;
+    const target =
+      findNearestLabelCell(gCx, gCy, printLabelLayout) ??
+      printLabelLayout.cells.find((c) => !c.disabled) ??
+      null;
+    if (!target) return;
+    const dx = target.cxMm - gCx;
+    const dy = target.cyMm - gCy;
+    if (Math.abs(dx) < 0.05 && Math.abs(dy) < 0.05) return;
+
+    const before = captureSnapshot();
+    const nextOffsets = cloneShapeOffsets(printShapeOffsets);
+    for (const gid of grp.memberIds) {
+      const orig = nextOffsets[gid] ?? [0, 0];
+      nextOffsets[gid] = [
+        Math.round((orig[0] + dx) * 100) / 100,
+        Math.round((orig[1] + dy) * 100) / 100,
+      ];
+    }
+    const after = captureSnapshot({ printShapeOffsets: nextOffsets });
+    recordHistory("Etiket hücresine ortala", before, after, false);
+    setPrintShapeOffsets(nextOffsets);
+    void refreshPrintCut({ shapeOffsets: nextOffsets, background: true });
+    pushToast("info", `Parça #${target.index} etiket hücresine ortalandı.`);
+  };
+
+  const handlePrintFitToCell = () => {
+    if (busy || !selectedPrintShapeId || !printPreview) return;
+    const grp = getSelectedPrintGroupBounds(selectedPrintShapeId);
+    if (!grp || grp.width < 1e-4 || grp.height < 1e-4) return;
+    const gCx = grp.minX + grp.width * 0.5;
+    const gCy = grp.minY + grp.height * 0.5;
+    const target =
+      findNearestLabelCell(gCx, gCy, printLabelLayout) ??
+      printLabelLayout.cells.find((c) => !c.disabled) ??
+      null;
+    if (!target) return;
+
+    const store = useAppStore.getState();
+    const memberSet = new Set(grp.memberIds);
+    const targetShapes = store.shapes.filter((s) => memberSet.has(s.id) && !s.locked);
+    if (targetShapes.length === 0) return;
+    const oldBounds = getSelectionBounds(targetShapes);
+    if (!oldBounds) return;
+    const oldW = oldBounds.maxX - oldBounds.minX;
+    const oldH = oldBounds.maxY - oldBounds.minY;
+    if (oldW < 1e-4 || oldH < 1e-4) return;
+
+    const fitScale = computeFitScaleForCell(
+      oldW,
+      oldH,
+      labelGrid.cellWidthMm,
+      labelGrid.cellHeightMm,
+      labelGrid.safeMarginMm,
+    );
+    const newW = oldW * fitScale;
+    const newH = oldH * fitScale;
+    const oldCx = (oldBounds.minX + oldBounds.maxX) * 0.5;
+    const oldCy = (oldBounds.minY + oldBounds.maxY) * 0.5;
+    const newBounds = {
+      minX: oldCx - newW * 0.5,
+      maxX: oldCx + newW * 0.5,
+      minY: oldCy - newH * 0.5,
+      maxY: oldCy + newH * 0.5,
+    };
+
+    const nextShapes = store.shapes.map((sh) =>
+      memberSet.has(sh.id) && !sh.locked ? remapShapeBounds(sh, oldBounds, newBounds) : sh,
+    );
+    const before = captureSnapshot();
+    const nextOffsets = cloneShapeOffsets(printShapeOffsets);
+    const dx = target.cxMm - gCx;
+    const dy = target.cyMm - gCy;
+    for (const gid of grp.memberIds) {
+      const orig = nextOffsets[gid] ?? [0, 0];
+      nextOffsets[gid] = [
+        Math.round((orig[0] + dx) * 100) / 100,
+        Math.round((orig[1] + dy) * 100) / 100,
+      ];
+    }
+
+    commitAtomicCanvasState(nextShapes, store.layers, store.selectedShapeIds);
+    const after = captureSnapshot({ printShapeOffsets: nextOffsets, cameoSyncedShapes: null });
+    recordHistory("Etiket hücresine sığdır", before, after, true);
+    setPrintShapeOffsets(nextOffsets);
+    setCameoSyncedShapes(null);
+    void refreshPrintCut({
+      shapeOffsets: nextOffsets,
+      shapesOverride: nextShapes,
+      layersOverride: store.layers,
+      background: true,
+    });
+    pushToast("success", `Parça #${target.index} etiket hücresine sığdırıldı.`);
+  };
+
+  const handlePrintFillAllCells = async () => {
+    if (busy) return;
+    const store = useAppStore.getState();
+    const allGroups = buildPrintCutNestGroups(store.shapes, store.layers);
+    if (allGroups.length === 0) {
+      pushToast("warning", "Sayfayı doldurmak için en az bir etiket/şekil olmalıdır.");
+      return;
+    }
+    const activeCells = printLabelLayout.cells.filter((c) => !c.disabled);
+    if (activeCells.length === 0) {
+      pushToast("warning", "Doldurulacak aktif etiket hücresi bulunamadı.");
+      return;
+    }
+
+    const selIds =
+      selectedPrintShapeIds.length > 0 ? selectedPrintShapeIds : store.selectedShapeIds;
+    const selSet = new Set(selIds);
+    const matchedGroups = allGroups.filter((g) => g.memberIds.some((id) => selSet.has(id)));
+    const seedGroups = matchedGroups.length > 0 ? matchedGroups : [allGroups[0]];
+
+    const keepSeedKeys = new Set(seedGroups.map((g) => g.groupKey));
+    const otherProdIds = new Set<string>();
+    for (const g of allGroups) {
+      if (!keepSeedKeys.has(g.groupKey)) {
+        for (const id of g.memberIds) otherProdIds.add(id);
+      }
+    }
+
+    // Place each design directly at its target cell center in Design world coordinates
+    // and switch to "preserve" mode so Design canvas and Print & Cut stay 1:1 synced.
+    let curShapes = store.shapes.filter((sh) => !otherProdIds.has(sh.id));
+    const assignments = assignDesignsToLabelCells(
+      activeCells.length,
+      seedGroups.length,
+      labelFillOrder,
+    );
+
+    const before = captureSnapshot();
+    const movedById = new Map<string, CanvasShape>();
+    const usedSeed = new Set<number>();
+    const clones: CanvasShape[] = [];
+
+    for (let cellIdx = 0; cellIdx < activeCells.length; cellIdx += 1) {
+      const designIdx = assignments[cellIdx];
+      const seedGroup = seedGroups[designIdx];
+      const cell = activeCells[cellIdx];
+      const gcx = (seedGroup.bounds.minX + seedGroup.bounds.maxX) * 0.5;
+      const gcy = (seedGroup.bounds.minY + seedGroup.bounds.maxY) * 0.5;
+      const worldDx = designSheetOrigin.xMm + cell.cxMm - gcx;
+      const worldDy = designSheetOrigin.topYMm - cell.cyMm - gcy;
+
+      if (!usedSeed.has(designIdx)) {
+        usedSeed.add(designIdx);
+        for (const sh of seedGroup.shapes) {
+          movedById.set(sh.id, translateShape(sh, worldDx, worldDy));
+        }
+      } else {
+        const newGroupId = seedGroup.shapes.length > 1 ? createShapeId("lblgrp") : undefined;
+        for (const sh of seedGroup.shapes) {
+          const moved = translateShape(sh, worldDx, worldDy);
+          clones.push({
+            ...moved,
+            id: createShapeId(sh.type),
+            ...(newGroupId ? { groupId: newGroupId } : { groupId: undefined }),
+          });
+        }
+      }
+    }
+
+    // Drop any seed groups that had no cell assigned (when activeCells < seedGroups)
+    if (usedSeed.size < seedGroups.length) {
+      const unusedIds = new Set<string>();
+      seedGroups.forEach((g, idx) => {
+        if (!usedSeed.has(idx)) {
+          for (const mid of g.memberIds) unusedIds.add(mid);
+        }
+      });
+      curShapes = curShapes.filter((sh) => !unusedIds.has(sh.id));
+    }
+
+    curShapes = [...curShapes.map((sh) => movedById.get(sh.id) ?? sh), ...clones];
+
+    const usedPrimaryIds = seedGroups
+      .filter((_, idx) => usedSeed.has(idx))
+      .map((g) => g.memberIds[0]);
+    const finalSelIds = usedPrimaryIds.length > 0 ? usedPrimaryIds : [seedGroups[0].memberIds[0]];
+
+    commitAtomicCanvasState(curShapes, store.layers, finalSelIds);
+    setPlacementMode("preserve");
+    setPrintOffsetX(0);
+    setPrintOffsetY(0);
+    committedOffsetRef.current = { x: 0, y: 0 };
+    setPrintShapeOffsets({});
+    setSelectedPrintShapeIds(finalSelIds);
+    setCameoSyncedShapes(null);
+    const after = captureSnapshot({
+      placementMode: "preserve",
+      printOffsetX: 0,
+      printOffsetY: 0,
+      printShapeOffsets: {},
+      selectedPrintShapeId: finalSelIds[finalSelIds.length - 1],
+      selectedPrintShapeIds: finalSelIds,
+      cameoSyncedShapes: null,
+    });
+    recordHistory("Etiket hücrelerini doldur", before, after, true);
+    if (usedSeed.size > 1) {
+      pushToast(
+        "success",
+        `${usedSeed.size} farklı tasarım ${activeCells.length} etiket hücresine dağıtıldı (${labelFillOrder === "block" ? "Eşit Blok" : "Sırayla"}).`,
+      );
+    } else {
+      pushToast("success", `${activeCells.length} etiket hücresi merkezlenerek dolduruldu.`);
+    }
+    await refreshPrintCut({
+      placementMode: "preserve",
+      offsetXMm: 0,
+      offsetYMm: 0,
+      shapeOffsets: {},
+      shapesOverride: curShapes,
+      layersOverride: store.layers,
+      background: true,
+    });
   };
 
   refreshPrintCutRef.current = refreshPrintCut;
@@ -1672,6 +2178,13 @@ export function CutCoreStudioViews() {
         "success",
         `Print & Cut ${format.toUpperCase()} kaydedildi (${(bytes / 1024).toFixed(1)} KB). Baskıda '%100 / Gerçek Boyut' seçin.`,
       );
+      if (format === "pdf" && autoOpenExportedPdf) {
+        try {
+          await tauriApi.openFileInSystem(filePath);
+        } catch (openErr) {
+          pushToast("warning", `PDF kaydedildi ancak otomatik açılamadı: ${errorToText(openErr)}`);
+        }
+      }
     } catch (err) {
       pushToast("error", `Baskı dışa aktarma hatası: ${errorToText(err)}`);
     } finally {
@@ -1727,13 +2240,27 @@ export function CutCoreStudioViews() {
   };
 
   const handleFillPageWithStickers = async () => {
-    const visibleLayerSet = new Set(layers.filter((l) => l.visible && !l.isToolLayer).map((l) => l.id));
-    const sel = shapes.filter((s) => selectedShapeIds.includes(s.id) && visibleLayerSet.has(s.layerId));
-    const seed = sel.length > 0 ? sel : shapes.filter((s) => visibleLayerSet.has(s.layerId));
-    if (seed.length === 0) {
+    if (labelGrid.enabled && printLabelLayout.activeCount > 0) {
+      await handlePrintFillAllCells();
+      return;
+    }
+    const allGroups = buildPrintCutNestGroups(shapes, layers);
+    if (allGroups.length === 0) {
       pushToast("warning", "Sayfayı doldurmak için en az bir etiket/şekil olmalıdır.");
       return;
     }
+    const preferredId = selectedPrintShapeId ?? selectedShapeIds[0] ?? null;
+    const seedGroup =
+      (preferredId ? allGroups.find((g) => g.memberIds.includes(preferredId)) : undefined) ??
+      allGroups[0];
+    const seed = seedGroup.shapes;
+    const otherProdIds = new Set<string>();
+    for (const g of allGroups) {
+      if (g.groupKey !== seedGroup.groupKey) {
+        for (const id of g.memberIds) otherProdIds.add(id);
+      }
+    }
+    const preservedShapes = shapes.filter((sh) => !otherProdIds.has(sh.id));
     let minX = Infinity;
     let minY = Infinity;
     let maxX = -Infinity;
@@ -1794,18 +2321,22 @@ export function CutCoreStudioViews() {
       }
     }
     const before = captureSnapshot();
-    const mergedShapes = shapes.concat(clones);
-    commitAtomicCanvasState(mergedShapes, layers, selectedShapeIds);
+    const mergedShapes = preservedShapes.concat(clones);
+    commitAtomicCanvasState(mergedShapes, layers, seedGroup.memberIds);
     setPlacementMode("top_left");
     setPrintOffsetX(0);
     setPrintOffsetY(0);
     setPrintShapeOffsets({});
+    setSelectedPrintShapeId(seedGroup.memberIds[0]);
+    setCameoSyncedShapes(null);
     committedOffsetRef.current = { x: 0, y: 0 };
     const after = captureSnapshot({
       placementMode: "top_left",
       printOffsetX: 0,
       printOffsetY: 0,
       printShapeOffsets: {},
+      selectedPrintShapeId: seedGroup.memberIds[0],
+      cameoSyncedShapes: null,
     });
     recordHistory("Sayfayı etiketle doldur", before, after, true);
     pushToast("success", `Sayfa dolduruldu: ${cols}×${rows} = ${total} adet etiket!`);
@@ -2598,8 +3129,23 @@ export function CutCoreStudioViews() {
                 <label className="space-y-1"><span className="text-[10px] text-muted">Sayfa Y (mm)</span><NumericInput min={50} max={1500} value={pageH} onChange={setPageH} onCommit={(v) => commitPageParamsHistory({ pageH: v })} className="w-full h-7 rounded bg-bg border border-border px-2 font-mono text-text" /></label>
                 <label className="space-y-1"><span className="text-[10px] text-muted">Taşma Payı / Bleed</span><NumericInput min={0} max={10} step={0.25} value={bleedMm} onChange={setBleedMm} onCommit={(v) => commitPageParamsHistory({ bleedMm: v })} className="w-full h-7 rounded bg-bg border border-border px-2 font-mono text-text" /></label>
                 <label className="space-y-1"><span className="text-[10px] text-muted">İşaret Kenar (mm)</span><NumericInput min={2} max={80} value={markInsetMm} onChange={setMarkInsetMm} onCommit={(v) => commitPageParamsHistory({ markInsetMm: v })} className="w-full h-7 rounded bg-bg border border-border px-2 font-mono text-text" /></label>
+                <label className="space-y-1"><span className="text-[10px] text-muted">Alt İşaret (mm)</span><NumericInput min={2} max={120} value={markBottomInsetMm} onChange={setMarkBottomInsetMm} onCommit={(v) => commitPageParamsHistory({ markBottomInsetMm: v })} className="w-full h-7 rounded bg-bg border border-border px-2 font-mono text-text" /></label>
                 <label className="space-y-1"><span className="text-[10px] text-muted">İşaret Kolu (mm)</span><NumericInput min={3} max={40} value={markLengthMm} onChange={setMarkLengthMm} onCommit={(v) => commitPageParamsHistory({ markLengthMm: v })} className="w-full h-7 rounded bg-bg border border-border px-2 font-mono text-text" /></label>
                 <label className="space-y-1"><span className="text-[10px] text-muted">Kalınlık (mm)</span><NumericInput min={0.2} max={3} step={0.1} value={markThicknessMm} onChange={setMarkThicknessMm} onCommit={(v) => commitPageParamsHistory({ markThicknessMm: v })} className="w-full h-7 rounded bg-bg border border-border px-2 font-mono text-text" /></label>
+                <div className="col-span-2 flex items-center justify-end">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMarkBottomInsetMm(55);
+                      commitPageParamsHistory({ markBottomInsetMm: 55 });
+                      void refreshPrintCut({ markBottomInsetMm: 55, background: true });
+                    }}
+                    title="Matsız A4 beslemede alt kayıt işaretinin rulodan kaçmasını önlemek için alt payı 55 mm yapar"
+                    className="h-5 px-2 rounded border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 text-[9.5px] text-sky-600 font-medium"
+                  >
+                    Matsız A4 Güvenli Alt Pay (55 mm)
+                  </button>
+                </div>
               </div>
               <label className="block space-y-1">
                 <span className="text-[10px] text-muted">Kayıt İşareti Tipi</span>
@@ -2721,8 +3267,20 @@ export function CutCoreStudioViews() {
                 </button>
                 <div className="flex gap-1.5 pt-0.5">
                   <NumericInput min={0.5} max={20} step={0.5} value={fillGapMm} onChange={setFillGapMm} className="w-14 h-7 rounded bg-panel border border-border px-1.5 font-mono text-[10px] text-text" title="Etiket arası boşluk (mm)" />
-                  <button type="button" disabled={busy} onClick={() => void handleFillPageWithStickers()} className="flex-1 h-7 rounded border border-amber-500/40 bg-amber-500/15 hover:bg-amber-500/25 text-amber-400 font-medium text-[10px] disabled:opacity-40">
-                    Sayfayı Doldur (A4/A3)
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleFillPageWithStickers()}
+                    title={
+                      labelGrid.enabled
+                        ? "Etiket bölümleme aktif: eski yerleşimi temizleyip yalnızca aktif hücrelerin merkezine doldurur"
+                        : "Eski yerleşimi temizleyip sayfayı seçili etiketle doldurur"
+                    }
+                    className="flex-1 h-7 rounded border border-amber-500/40 bg-amber-500/15 hover:bg-amber-500/25 text-amber-400 font-medium text-[10px] disabled:opacity-40"
+                  >
+                    {labelGrid.enabled && printLabelLayout.activeCount > 0
+                      ? `Sayfayı Doldur (${printLabelLayout.activeCount} Hücre)`
+                      : "Sayfayı Doldur (A4/A3)"}
                   </button>
                 </div>
                 <div className="pt-1.5 border-t border-border/60 space-y-1.5">
@@ -2819,7 +3377,28 @@ export function CutCoreStudioViews() {
 
               <div className="p-2 rounded border border-border/80 bg-bg/60 space-y-2">
                 <div className="text-[10px] font-semibold text-muted uppercase">Sayfa Yerleşimi</div>
-                <div className="grid grid-cols-3 gap-1">
+                <div className="grid grid-cols-2 gap-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const before = captureSnapshot();
+                      const after = captureSnapshot({
+                        placementMode: "preserve",
+                        printOffsetX: 0,
+                        printOffsetY: 0,
+                      });
+                      recordHistory("Sayfa yerleşimi: Tuval (1:1)", before, after, false);
+                      setPlacementMode("preserve");
+                      setPrintOffsetX(0);
+                      setPrintOffsetY(0);
+                      committedOffsetRef.current = { x: 0, y: 0 };
+                      void refreshPrintCut({ placementMode: "preserve", offsetXMm: 0, offsetYMm: 0, background: true });
+                    }}
+                    title="Ana tasarım tuvalindeki gerçek koordinatları bozmadan 1:1 koru"
+                    className={`h-6 rounded border text-[10px] ${placementMode === "preserve" ? "border-purple-400 bg-purple-500/20 text-amber-900 font-semibold" : "border-border bg-panel text-muted hover:text-text"}`}
+                  >
+                    Tuval (1:1)
+                  </button>
                   <button
                     type="button"
                     onClick={() => {
@@ -2865,15 +3444,16 @@ export function CutCoreStudioViews() {
                     onClick={() => {
                       const before = captureSnapshot();
                       const after = captureSnapshot({
-                        placementMode: "center",
+                        placementMode: "preserve",
                         printOffsetX: 0,
                         printOffsetY: 0,
                         printShapeOffsets: {},
                         selectedPrintShapeId: null,
+                        selectedPrintShapeIds: [],
                         cameoSyncedShapes: null,
                       });
                       recordHistory("Yerleşimi sıfırla", before, after, false);
-                      setPlacementMode("center");
+                      setPlacementMode("preserve");
                       setPrintOffsetX(0);
                       setPrintOffsetY(0);
                       setPrintShapeOffsets({});
@@ -2881,7 +3461,7 @@ export function CutCoreStudioViews() {
                       setCameoSyncedShapes(null);
                       committedOffsetRef.current = { x: 0, y: 0 };
                       void refreshPrintCut({
-                        placementMode: "center",
+                        placementMode: "preserve",
                         offsetXMm: 0,
                         offsetYMm: 0,
                         shapeOffsets: {},
@@ -2915,28 +3495,24 @@ export function CutCoreStudioViews() {
                     />
                   </label>
                 </div>
-                {selectedPrintShapeId && printPreview && (() => {
-                  const sel = printPreview.placedShapes.find((s) => s.shapeId === selectedPrintShapeId);
-                  if (!sel) return null;
+                {selectedPrintShapeIds.length > 0 && printPreview && (() => {
+                  const selBounds = getSelectedPrintSelectionBounds(selectedPrintShapeIds);
+                  if (!selBounds) return null;
                   return (
                     <div className="pt-1 border-t border-border/60 space-y-1 text-[10px] font-mono">
                       <div className="flex items-center justify-between gap-1">
                         <span className="text-purple-300 truncate">
-                          X:{sel.boundsMm[0].toFixed(1)} Y:{sel.boundsMm[1].toFixed(1)}
+                          {selBounds.groupCount > 1
+                            ? `${selBounds.groupCount} parça seçili`
+                            : `X:${selBounds.minX.toFixed(1)} Y:${selBounds.minY.toFixed(1)}`}
                         </span>
                         <div className="flex items-center gap-1 shrink-0">
                           <button
                             type="button"
                             onClick={() => {
-                              const targetShape = shapes.find((s) => s.id === selectedPrintShapeId);
-                              const idsToReset = targetShape?.groupId
-                                ? shapes
-                                  .filter((s) => s.groupId === targetShape.groupId)
-                                  .map((s) => s.id)
-                                : [selectedPrintShapeId];
                               const next = cloneShapeOffsets(printShapeOffsets);
                               let changed = false;
-                              for (const id of idsToReset) {
+                              for (const id of selBounds.memberIds) {
                                 if (id in next) {
                                   delete next[id];
                                   changed = true;
@@ -3078,6 +3654,23 @@ export function CutCoreStudioViews() {
                   <Download className="w-3.5 h-3.5" />
                   Baskı PDF (1:1 Gerçek Boyut)
                 </button>
+                <label className="flex items-center gap-1.5 cursor-pointer text-[10px] text-muted hover:text-text select-none px-0.5">
+                  <input
+                    type="checkbox"
+                    checked={autoOpenExportedPdf}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setAutoOpenExportedPdf(next);
+                      try {
+                        localStorage.setItem("cutcore-printcut-auto-open-pdf", next ? "1" : "0");
+                      } catch {
+                        // Ignore storage errors.
+                      }
+                    }}
+                    className="accent-[var(--lc-accent)]"
+                  />
+                  <span>PDF oluşturulunca otomatik aç</span>
+                </label>
                 <div className="grid grid-cols-2 gap-1">
                   <button type="button" disabled={busy || shapes.length === 0} onClick={() => void handleExportPrintCut("png")} className="h-7 rounded border border-border bg-surface hover:border-accent text-text text-[10px] disabled:opacity-40">
                     PNG (300 DPI)
@@ -3115,9 +3708,6 @@ export function CutCoreStudioViews() {
                       });
                       recordHistory("Yerleşimi Cameo'ya aktar", before, after, false);
                       setCameoSyncedShapes(nextCameoSynced);
-                      if (silMatId === "none") {
-                        setSilMatId("12x12");
-                      }
                       setSilMediaW(printPreview.pageWidthMm);
                       setSilMediaH(printPreview.pageHeightMm);
                       setSilUseRegmarks(true);
@@ -3239,6 +3829,19 @@ export function CutCoreStudioViews() {
                       )}
                     </div>
                     <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setLabelGrid({ enabled: !labelGrid.enabled })}
+                        title="Etiket Bölümleme Kılavuzlarını Göster/Gizle (Ctrl+Shift+L)"
+                        className={`h-6 px-2 rounded border flex items-center gap-1 text-[10px] transition-colors ${
+                          labelGrid.enabled
+                            ? "border-purple-500/60 bg-purple-500/15 text-purple-600 font-semibold"
+                            : "border-border bg-panel text-muted hover:text-text hover:border-purple-500/40"
+                        }`}
+                      >
+                        <Grid className="w-3 h-3" />
+                        <span>Kılavuz</span>
+                      </button>
                       <button type="button" onClick={() => setPrintZoom((z) => Math.max(0.5, z / 1.25))} className="h-6 w-6 rounded border border-border bg-panel hover:border-purple-500/60 flex items-center justify-center text-muted hover:text-text" title="Uzaklaştır">
                         <Minus className="w-3 h-3" />
                       </button>
@@ -3256,7 +3859,18 @@ export function CutCoreStudioViews() {
                     ref={printViewportRef}
                     onMouseDown={(e) => {
                       if (e.button !== 0) return;
-                      setSelectedPrintShapeId(null);
+                      if (e.shiftKey && printPreview && printSvgRef.current) {
+                        e.preventDefault();
+                        const rect = printSvgRef.current.getBoundingClientRect();
+                        if (rect.width >= 1 && rect.height >= 1) {
+                          const x = ((e.clientX - rect.left) / rect.width) * printPreview.pageWidthMm;
+                          const y = ((e.clientY - rect.top) / rect.height) * printPreview.pageHeightMm;
+                          printMarqueeRef.current = { x1: x, y1: y, x2: x, y2: y, additive: true };
+                          setPrintMarquee({ x1: x, y1: y, x2: x, y2: y });
+                          return;
+                        }
+                      }
+                      setSelectedPrintShapeIds([]);
                       printPanDragRef.current = {
                         startX: e.clientX,
                         startY: e.clientY,
@@ -3309,129 +3923,117 @@ export function CutCoreStudioViews() {
                           vectorEffect="non-scaling-stroke"
                           pointerEvents="none"
                         />
-                        {/* Sticker Görselleri (Grup Kilitli Sürükleme) */}
-                        {printPreview.placedImages.map((im) => {
-                          const isMoving = liveDragGroupIds.has(im.shapeId);
-                          const dx = isMoving && liveDragDelta ? liveDragDelta.dx : 0;
-                          const dy = isMoving && liveDragDelta ? liveDragDelta.dy : 0;
-                          const [bx, by, bw, bh] = im.boundsMm;
-                          const rotTf =
-                            Math.abs(im.rotationDeg) > 1e-4
-                              ? `rotate(${-im.rotationDeg} ${bx + bw * 0.5} ${by + bh * 0.5})`
-                              : undefined;
-                          const startGroupDrag = (e: React.MouseEvent) => {
+                        {/* Sticker Görselleri (Grup Kilitli & Çoklu Seçim Sürükleme) */}
+                        {(() => {
+                          const startPrintItemDrag = (
+                            e: React.MouseEvent,
+                            itemShapeId: string,
+                            itemGroupId?: string | null,
+                          ) => {
                             if (e.button !== 0) return;
                             e.stopPropagation();
                             e.preventDefault();
-                            setSelectedPrintShapeId(im.shapeId);
-                            const [sx, sy, sw, sh] = printPreview.safeAreaMm;
-                            const members = im.groupId
-                              ? [
-                                ...printPreview.placedImages.filter((x) => x.groupId === im.groupId),
-                                ...printPreview.placedShapes.filter((x) => x.groupId === im.groupId),
-                              ]
-                              : [im];
-                            const memberIds = members.map((m) => m.shapeId);
-                            let gMinX = Infinity;
-                            let gMinY = Infinity;
-                            let gMaxX = -Infinity;
-                            let gMaxY = -Infinity;
+
+                            const allItems = [...printPreview.placedImages, ...printPreview.placedShapes];
+                            const itemGroupIds = new Set<string>(
+                              itemGroupId
+                                ? allItems.filter((x) => x.groupId === itemGroupId).map((x) => x.shapeId)
+                                : [itemShapeId],
+                            );
+
+                            if (e.shiftKey) {
+                              const alreadySelected = selectedPrintShapeIds.some((id) => itemGroupIds.has(id));
+                              if (alreadySelected) {
+                                setSelectedPrintShapeIds(selectedPrintShapeIds.filter((id) => !itemGroupIds.has(id)));
+                              } else {
+                                setSelectedPrintShapeIds([...selectedPrintShapeIds, itemShapeId]);
+                              }
+                              return;
+                            }
+
+                            const keepMulti =
+                              selectedPrintShapeIds.length > 1 && selectedPrintMemberSet.has(itemShapeId);
+                            const effectiveIds = keepMulti ? selectedPrintShapeIds : [itemShapeId];
+                            if (!keepMulti) {
+                              setSelectedPrintShapeIds([itemShapeId]);
+                            }
+
+                            const bounds = getSelectedPrintSelectionBounds(effectiveIds);
+                            if (!bounds) return;
+                            const [sx, sy, sw, sh] =
+                              placementMode === "preserve"
+                                ? [0, 0, printPreview.pageWidthMm, printPreview.pageHeightMm]
+                                : printPreview.safeAreaMm;
                             const origOffsets: Record<string, [number, number]> = {};
-                            for (const m of members) {
-                              gMinX = Math.min(gMinX, m.boundsMm[0]);
-                              gMinY = Math.min(gMinY, m.boundsMm[1]);
-                              gMaxX = Math.max(gMaxX, m.boundsMm[0] + m.boundsMm[2]);
-                              gMaxY = Math.max(gMaxY, m.boundsMm[1] + m.boundsMm[3]);
+                            for (const m of bounds.members) {
                               origOffsets[m.shapeId] = printShapeOffsets[m.shapeId] ?? [0, 0];
                             }
                             printShapeDragRef.current = {
-                              shapeId: im.shapeId,
-                              groupIds: memberIds,
+                              shapeId: itemShapeId,
+                              groupIds: bounds.memberIds,
                               startClientX: e.clientX,
                               startClientY: e.clientY,
                               origOffsets,
                               liveDx: 0,
                               liveDy: 0,
-                              minDx: sx - gMinX,
-                              maxDx: sx + sw - gMaxX,
-                              minDy: sy - gMinY,
-                              maxDy: sy + sh - gMaxY,
+                              minDx: sx - bounds.minX,
+                              maxDx: sx + sw - bounds.maxX,
+                              minDy: sy - bounds.minY,
+                              maxDy: sy + sh - bounds.maxY,
+                              groupCenterX: (bounds.minX + bounds.maxX) * 0.5,
+                              groupCenterY: (bounds.minY + bounds.maxY) * 0.5,
                               altDuplicate: e.altKey,
                             };
-                            setLiveDragGroupIds(new Set(memberIds));
-                            setLiveDragDelta({ shapeId: im.shapeId, dx: 0, dy: 0 });
+                            setLiveDragGroupIds(new Set(bounds.memberIds));
+                            setLiveDragDelta({ shapeId: itemShapeId, dx: 0, dy: 0 });
                           };
+
                           return (
-                            <g key={`im-${im.shapeId}`} transform={dx !== 0 || dy !== 0 ? `translate(${dx}, ${dy})` : undefined} className="cursor-move" onMouseDown={startGroupDrag}>
-                              <image
-                                href={im.dataUrl}
-                                x={bx}
-                                y={by}
-                                width={bw}
-                                height={bh}
-                                preserveAspectRatio="none"
-                                transform={rotTf}
-                              />
-                              {im.shapeId === selectedPrintShapeId && (
-                                <rect x={bx - 0.6} y={by - 0.6} width={bw + 1.2} height={bh + 1.2} fill="none" stroke="#9333ea" strokeWidth={1.3} strokeDasharray="3 2" vectorEffect="non-scaling-stroke" pointerEvents="none" />
-                              )}
-                            </g>
-                          );
-                        })}
-                        {printPreview.placedShapes.map((ps) => {
-                          const isSel = ps.shapeId === selectedPrintShapeId;
-                          const isMoving = liveDragGroupIds.has(ps.shapeId);
-                          const dx = isMoving && liveDragDelta ? liveDragDelta.dx : 0;
-                          const dy = isMoving && liveDragDelta ? liveDragDelta.dy : 0;
-                          const hasImgs = printPreview.placedImages.length > 0;
-                          return (
-                            <g
-                              key={ps.shapeId}
-                              transform={dx !== 0 || dy !== 0 ? `translate(${dx}, ${dy})` : undefined}
-                              className="cursor-move"
-                              onMouseDown={(e) => {
-                                if (e.button !== 0) return;
-                                e.stopPropagation();
-                                e.preventDefault();
-                                setSelectedPrintShapeId(ps.shapeId);
-                                const [sx, sy, sw, sh] = printPreview.safeAreaMm;
-                                const members = ps.groupId
-                                  ? [
-                                    ...printPreview.placedImages.filter((x) => x.groupId === ps.groupId),
-                                    ...printPreview.placedShapes.filter((x) => x.groupId === ps.groupId),
-                                  ]
-                                  : [ps];
-                                const memberIds = members.map((m) => m.shapeId);
-                                let gMinX = Infinity;
-                                let gMinY = Infinity;
-                                let gMaxX = -Infinity;
-                                let gMaxY = -Infinity;
-                                const origOffsets: Record<string, [number, number]> = {};
-                                for (const m of members) {
-                                  gMinX = Math.min(gMinX, m.boundsMm[0]);
-                                  gMinY = Math.min(gMinY, m.boundsMm[1]);
-                                  gMaxX = Math.max(gMaxX, m.boundsMm[0] + m.boundsMm[2]);
-                                  gMaxY = Math.max(gMaxY, m.boundsMm[1] + m.boundsMm[3]);
-                                  origOffsets[m.shapeId] = printShapeOffsets[m.shapeId] ?? [0, 0];
-                                }
-                                printShapeDragRef.current = {
-                                  shapeId: ps.shapeId,
-                                  groupIds: memberIds,
-                                  startClientX: e.clientX,
-                                  startClientY: e.clientY,
-                                  origOffsets,
-                                  liveDx: 0,
-                                  liveDy: 0,
-                                  minDx: sx - gMinX,
-                                  maxDx: sx + sw - gMaxX,
-                                  minDy: sy - gMinY,
-                                  maxDy: sy + sh - gMaxY,
-                                  altDuplicate: e.altKey,
-                                };
-                                setLiveDragGroupIds(new Set(memberIds));
-                                setLiveDragDelta({ shapeId: ps.shapeId, dx: 0, dy: 0 });
-                              }}
-                            >
+                            <>
+                              {printPreview.placedImages.map((im) => {
+                                const isMoving = liveDragGroupIds.has(im.shapeId);
+                                const dx = isMoving && liveDragDelta ? liveDragDelta.dx : 0;
+                                const dy = isMoving && liveDragDelta ? liveDragDelta.dy : 0;
+                                const [bx, by, bw, bh] = im.boundsMm;
+                                const rotTf =
+                                  Math.abs(im.rotationDeg) > 1e-4
+                                    ? `rotate(${-im.rotationDeg} ${bx + bw * 0.5} ${by + bh * 0.5})`
+                                    : undefined;
+                                return (
+                                  <g
+                                    key={`im-${im.shapeId}`}
+                                    transform={dx !== 0 || dy !== 0 ? `translate(${dx}, ${dy})` : undefined}
+                                    className="cursor-move"
+                                    onMouseDown={(e) => startPrintItemDrag(e, im.shapeId, im.groupId)}
+                                  >
+                                    <image
+                                      href={im.dataUrl}
+                                      x={bx}
+                                      y={by}
+                                      width={bw}
+                                      height={bh}
+                                      preserveAspectRatio="none"
+                                      transform={rotTf}
+                                    />
+                                    {selectedPrintMemberSet.has(im.shapeId) && (
+                                      <rect x={bx - 0.6} y={by - 0.6} width={bw + 1.2} height={bh + 1.2} fill="none" stroke="#9333ea" strokeWidth={1.3} strokeDasharray="3 2" vectorEffect="non-scaling-stroke" pointerEvents="none" />
+                                    )}
+                                  </g>
+                                );
+                              })}
+                              {printPreview.placedShapes.map((ps) => {
+                                const isSel = selectedPrintMemberSet.has(ps.shapeId);
+                                const isMoving = liveDragGroupIds.has(ps.shapeId);
+                                const dx = isMoving && liveDragDelta ? liveDragDelta.dx : 0;
+                                const dy = isMoving && liveDragDelta ? liveDragDelta.dy : 0;
+                                const hasImgs = printPreview.placedImages.length > 0;
+                                return (
+                                  <g
+                                    key={ps.shapeId}
+                                    transform={dx !== 0 || dy !== 0 ? `translate(${dx}, ${dy})` : undefined}
+                                    className="cursor-move"
+                                    onMouseDown={(e) => startPrintItemDrag(e, ps.shapeId, ps.groupId)}
+                                  >
                               {ps.bleedPaths.map((bp, bi) => (
                                 <path
                                   key={`bl-${bi}`}
@@ -3471,11 +4073,99 @@ export function CutCoreStudioViews() {
                             </g>
                           );
                         })}
+                            </>
+                          );
+                        })()}
                         <g fill="#000000" pointerEvents="none">
                           {printPreview.marks.map(([mx, my, mw, mh], mi) => (
                             <rect key={mi} x={mx} y={my} width={mw} height={mh} />
                           ))}
                         </g>
+                        {printMarquee && (
+                          <rect
+                            x={Math.min(printMarquee.x1, printMarquee.x2)}
+                            y={Math.min(printMarquee.y1, printMarquee.y2)}
+                            width={Math.abs(printMarquee.x2 - printMarquee.x1)}
+                            height={Math.abs(printMarquee.y2 - printMarquee.y1)}
+                            fill="#9333ea"
+                            fillOpacity={0.12}
+                            stroke="#9333ea"
+                            strokeWidth={1}
+                            strokeDasharray="3 2"
+                            vectorEffect="non-scaling-stroke"
+                            pointerEvents="none"
+                          />
+                        )}
+                        {/* Dinamik Etiket / Kağıt Bölümleme Kılavuzları (Yalnızca önizleme — baskıya girmez) */}
+                        {labelGrid.enabled && printLabelLayout.cells.length > 0 && (
+                          <g pointerEvents={editSkippedCells ? "auto" : "none"}>
+                            {printLabelLayout.cells.map((cell) => {
+                              const r = Math.min(labelGrid.cornerRadiusMm, cell.widthMm * 0.5, cell.heightMm * 0.5);
+                              const sm = Math.max(0, labelGrid.safeMarginMm);
+                              const showSafe =
+                                !cell.disabled && sm > 0.1 && cell.widthMm > sm * 2 + 1 && cell.heightMm > sm * 2 + 1;
+                              return (
+                                <g
+                                  key={`plg-${cell.key}`}
+                                  className={editSkippedCells ? "cursor-pointer" : undefined}
+                                  onMouseDown={
+                                    editSkippedCells
+                                      ? (e) => {
+                                          e.stopPropagation();
+                                          e.preventDefault();
+                                          toggleLabelGridCell(cell.key);
+                                        }
+                                      : undefined
+                                  }
+                                >
+                                  <rect
+                                    x={cell.xMm}
+                                    y={cell.yMm}
+                                    width={cell.widthMm}
+                                    height={cell.heightMm}
+                                    rx={r}
+                                    ry={r}
+                                    fill={cell.disabled ? "#64748b" : editSkippedCells ? "#9333ea" : "none"}
+                                    fillOpacity={cell.disabled ? 0.28 : editSkippedCells ? 0.04 : 0}
+                                    stroke={cell.disabled ? "#64748b" : "#9333ea"}
+                                    strokeOpacity={cell.disabled ? 0.65 : 0.78}
+                                    strokeWidth={1}
+                                    strokeDasharray="3 2"
+                                    vectorEffect="non-scaling-stroke"
+                                  />
+                                  {showSafe && (
+                                    <rect
+                                      x={cell.xMm + sm}
+                                      y={cell.yMm + sm}
+                                      width={cell.widthMm - sm * 2}
+                                      height={cell.heightMm - sm * 2}
+                                      rx={Math.max(0, r - sm)}
+                                      ry={Math.max(0, r - sm)}
+                                      fill="none"
+                                      stroke="#06b6d4"
+                                      strokeOpacity={0.55}
+                                      strokeWidth={0.7}
+                                      strokeDasharray="1.5 2"
+                                      vectorEffect="non-scaling-stroke"
+                                      pointerEvents="none"
+                                    />
+                                  )}
+                                  <text
+                                    x={cell.xMm + 1.5}
+                                    y={cell.yMm + 4.2}
+                                    fontSize={3.2}
+                                    fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                                    fill={cell.disabled ? "#475569" : "#7e22ce"}
+                                    fillOpacity={0.75}
+                                    pointerEvents="none"
+                                  >
+                                    {cell.disabled ? `${cell.index}×` : cell.index}
+                                  </text>
+                                </g>
+                              );
+                            })}
+                          </g>
+                        )}
                       </svg>
                     </div>
                     {printPreview.zoneWarnings.length > 0 && (
@@ -3484,11 +4174,32 @@ export function CutCoreStudioViews() {
                       </div>
                     )}
                     <div className="absolute bottom-2 left-2 px-2 py-0.5 rounded bg-black/65 border border-border/60 text-[10px] text-muted pointer-events-none">
-                      Parçaya Sürükle: Taşı (Grup Kilitli) • Kesikli: Kesim Rehberi (Baskıda Gizli) • Tekerlek: Zoom
+                      {editSkippedCells
+                        ? "Hücrelere tıklayarak atlanacak/aktif etiketleri işaretleyin"
+                        : "Parçaya Sürükle: Taşı • Shift+Tık / Shift+Sürükle / Ctrl+A: Çoklu Seçim • Tekerlek: Zoom"}
                     </div>
                   </div>
                 </>
               )}
+            </div>
+            {/* Sağ Etiket / Kağıt Bölümleme Paneli */}
+            <div className="w-64 border-l border-border bg-panel-alt p-2.5 overflow-y-auto shrink-0">
+              <LabelGridPanel
+                sheetWidthMm={printPreview?.pageWidthMm ?? pageW}
+                sheetHeightMm={printPreview?.pageHeightMm ?? pageH}
+                sheetLabel="Print & Cut Sayfası"
+                hasSelection={Boolean(selectedPrintShapeId && printPreview)}
+                markEditCellsMode={editSkippedCells}
+                onToggleMarkEditCellsMode={() => setEditSkippedCells((v) => !v)}
+                overlapWarning={labelMarkOverlapWarning}
+                onCenterInCell={handlePrintCenterInCell}
+                onFitToCell={handlePrintFitToCell}
+                onFillAllCells={handlePrintFillAllCells}
+                selectedDesignCount={selectedPrintDesignCount}
+                fillOrder={labelFillOrder}
+                onChangeFillOrder={setLabelFillOrder}
+                defaultExpanded
+              />
             </div>
           </div>
         )}
@@ -3651,6 +4362,18 @@ export function CutCoreStudioViews() {
                       if (d) {
                         setSilMediaW(d[0]);
                         setSilMediaH(d[1]);
+                      } else if (next === "none") {
+                        if ((cameoSyncedShapes || silUseRegmarks) && printPreview) {
+                          setSilMediaW(printPreview.pageWidthMm);
+                          setSilMediaH(printPreview.pageHeightMm);
+                        } else if (workspaceMaterial.enabled) {
+                          const mb = resolveMaterialBoundsMm(workspaceMaterial, workWidthMm, workHeightMm);
+                          setSilMediaW(Math.round(mb.width * 10) / 10);
+                          setSilMediaH(Math.round(mb.height * 10) / 10);
+                        } else {
+                          setSilMediaW(pageW);
+                          setSilMediaH(pageH);
+                        }
                       }
                       setSilDryRun(null);
                     }}
@@ -3690,6 +4413,52 @@ export function CutCoreStudioViews() {
                   <NumericInput min={20} max={3000} step={0.1} value={silMediaH} onChange={(v) => { setSilMediaH(v); setSilDryRun(null); }} className="w-full h-7 rounded bg-bg border border-border px-2 font-mono text-text" />
                 </label>
               </div>
+              <div className="flex flex-wrap gap-1">
+                {[
+                  { label: "A4", w: 210, h: 297 },
+                  { label: "A3", w: 297, h: 420 },
+                  { label: "Letter", w: 215.9, h: 279.4 },
+                ].map((sz) => (
+                  <button
+                    key={sz.label}
+                    type="button"
+                    onClick={() => {
+                      setSilMediaW(sz.w);
+                      setSilMediaH(sz.h);
+                      setSilDryRun(null);
+                    }}
+                    className="h-5 px-2 rounded border border-border bg-bg hover:border-accent text-[9.5px] text-muted hover:text-text"
+                  >
+                    {sz.label}
+                  </button>
+                ))}
+                {workspaceMaterial.enabled && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const mb = resolveMaterialBoundsMm(workspaceMaterial, workWidthMm, workHeightMm);
+                      setSilMediaW(Math.round(mb.width * 10) / 10);
+                      setSilMediaH(Math.round(mb.height * 10) / 10);
+                      setSilDryRun(null);
+                    }}
+                    className="h-5 px-2 rounded border border-accent/40 bg-accent/10 hover:bg-accent/20 text-[9.5px] text-accent font-medium"
+                  >
+                    Malzeme
+                  </button>
+                )}
+              </div>
+              {silUseRegmarks &&
+                silMatId === "none" &&
+                silMediaH - (silRegBox[1] + silRegBox[3]) < 50 && (
+                  <div className="p-2 rounded border border-red-500/50 bg-red-500/10 text-[10px] text-red-700 leading-snug">
+                    <strong>Kağıt rulodan kaçabilir:</strong> Alt kayıt işareti kağıt alt kenarına{" "}
+                    <span className="font-mono font-semibold">
+                      {Math.max(0, silMediaH - (silRegBox[1] + silRegBox[3])).toFixed(1)} mm
+                    </span>{" "}
+                    mesafede (&lt; 50 mm). Kesim matı (12×12) kullanın veya Print &amp; Cut ekranında{" "}
+                    <strong>Alt İşaret ≥ 55 mm / Kompakt İşaretler</strong> seçip yeniden yazdırın.
+                  </div>
+                )}
 
               <div className="space-y-1 pt-1 border-t border-border/60">
                 <div className="flex items-center justify-between">
@@ -3914,10 +4683,15 @@ export function CutCoreStudioViews() {
                   <span>Optik Kayıt İşareti (Print &amp; Cut)</span>
                 </label>
                 {silUseRegmarks && (
-                  <label className="flex items-center gap-2 cursor-pointer pl-5 text-[10px] text-muted">
-                    <input type="checkbox" checked={silRegQuad} onChange={(e) => { setSilRegQuad(e.target.checked); setSilDryRun(null); }} className="accent-[var(--lc-accent)]" />
-                    <span>4-Noktalı Tarama (TB124 — Alpha)</span>
-                  </label>
+                  <>
+                    <label className="flex items-center gap-2 cursor-pointer pl-5 text-[10px] text-muted">
+                      <input type="checkbox" checked={silRegQuad} onChange={(e) => { setSilRegQuad(e.target.checked); setSilDryRun(null); }} className="accent-[var(--lc-accent)]" />
+                      <span>4-Noktalı Tarama (TB124 — Alpha)</span>
+                    </label>
+                    <div className="pl-5 text-[9.5px] font-mono text-muted">
+                      Kutu: Sol {silRegBox[0].toFixed(1)} · Üst {silRegBox[1].toFixed(1)} · {silRegBox[2].toFixed(1)}×{silRegBox[3].toFixed(1)} mm
+                    </div>
+                  </>
                 )}
               </div>
             </div>

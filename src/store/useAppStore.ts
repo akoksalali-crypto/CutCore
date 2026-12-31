@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { DEFAULT_LABEL_GRID_SETTINGS } from "../utils/labelGrid";
 import {
   DEFAULT_THEME_SETTINGS,
   applyThemeToDocument,
@@ -89,6 +90,8 @@ import type {
   RectShape,
   RefOrigin9,
   RotarySettings,
+  CrosshairRuler,
+  LabelGridSettings,
   RulerGuide,
   SavedPosition,
   SnapSettings,
@@ -485,6 +488,8 @@ interface AppState {
   joinToleranceMm: number;
   refOrigin: RefOrigin9;
   guides: RulerGuide[];
+  crosshairRulers: CrosshairRuler[];
+  labelGrid: LabelGridSettings;
   showRulers: boolean;
   showGuides: boolean;
   guidesLocked: boolean;
@@ -621,6 +626,14 @@ interface AppState {
   setArcFixedRadiusMm: (r: number | null) => void;
   setRefOrigin: (o: RefOrigin9) => void;
   addGuide: (axis: "x" | "y", posMm: number) => void;
+  addGuides: (items: Array<{ axis: "x" | "y"; posMm: number }>) => void;
+  addCrosshairRuler: (xMm: number, yMm: number) => void;
+  updateCrosshairRuler: (id: string, xMm: number, yMm: number) => void;
+  removeCrosshairRuler: (id: string) => void;
+  clearCrosshairRulers: () => void;
+  setLabelGrid: (patch: Partial<LabelGridSettings>) => void;
+  toggleLabelGridCell: (cellKey: string) => void;
+  clearDisabledLabelGridCells: () => void;
   updateGuide: (id: string, posMm: number) => void;
   removeGuide: (id: string) => void;
   clearGuides: () => void;
@@ -832,6 +845,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   joinToleranceMm: 0.5,
   refOrigin: "bl",
   guides: [],
+  crosshairRulers: [],
+  labelGrid: { ...DEFAULT_LABEL_GRID_SETTINGS },
   showRulers: true,
   showGuides: true,
   guidesLocked: false,
@@ -1566,6 +1581,21 @@ export const useAppStore = create<AppState>((set, get) => ({
         { id: `guide-${Date.now()}-${s.guides.length}`, axis, posMm: roundMm(posMm) },
       ],
     })),
+  addGuides: (items) =>
+    set((s) => {
+      if (items.length === 0) return s;
+      const now = Date.now();
+      return {
+        guides: [
+          ...s.guides,
+          ...items.map((item, idx) => ({
+            id: `guide-${now}-${s.guides.length + idx}`,
+            axis: item.axis,
+            posMm: roundMm(item.posMm),
+          })),
+        ],
+      };
+    }),
   updateGuide: (id, posMm) =>
     set((s) => ({
       guides: s.guides.map((g) => (g.id === id ? { ...g, posMm: roundMm(posMm) } : g)),
@@ -1573,6 +1603,54 @@ export const useAppStore = create<AppState>((set, get) => ({
   removeGuide: (id) =>
     set((s) => ({ guides: s.guides.filter((g) => g.id !== id) })),
   clearGuides: () => set({ guides: [] }),
+  addCrosshairRuler: (xMm, yMm) =>
+    set((s) => ({
+      crosshairRulers: [
+        ...s.crosshairRulers,
+        {
+          id: `xruler-${Date.now()}-${s.crosshairRulers.length}`,
+          xMm: roundMm(xMm),
+          yMm: roundMm(yMm),
+        },
+      ],
+    })),
+  updateCrosshairRuler: (id, xMm, yMm) =>
+    set((s) => ({
+      crosshairRulers: s.crosshairRulers.map((r) =>
+        r.id === id ? { ...r, xMm: roundMm(xMm), yMm: roundMm(yMm) } : r,
+      ),
+    })),
+  removeCrosshairRuler: (id) =>
+    set((s) => ({
+      crosshairRulers: s.crosshairRulers.filter((r) => r.id !== id),
+    })),
+  clearCrosshairRulers: () => set({ crosshairRulers: [] }),
+  setLabelGrid: (patch) =>
+    set((s) => ({
+      labelGrid: {
+        ...s.labelGrid,
+        ...patch,
+      },
+    })),
+  toggleLabelGridCell: (cellKey) =>
+    set((s) => {
+      const exists = s.labelGrid.disabledCells.includes(cellKey);
+      return {
+        labelGrid: {
+          ...s.labelGrid,
+          disabledCells: exists
+            ? s.labelGrid.disabledCells.filter((k) => k !== cellKey)
+            : [...s.labelGrid.disabledCells, cellKey],
+        },
+      };
+    }),
+  clearDisabledLabelGridCells: () =>
+    set((s) => ({
+      labelGrid: {
+        ...s.labelGrid,
+        disabledCells: [],
+      },
+    })),
   setShowRulers: (showRulers) => set({ showRulers }),
   setShowGuides: (showGuides) => set({ showGuides }),
   setGuidesLocked: (guidesLocked) => set({ guidesLocked }),

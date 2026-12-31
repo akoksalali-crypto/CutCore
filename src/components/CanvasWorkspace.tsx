@@ -41,6 +41,8 @@ import {
 import { createShapeId, useAppStore } from "../store/useAppStore";
 import { resolveModeCapabilities } from "../config/modeCapabilities";
 import { HorizontalRuler, RulerCorner, VerticalRuler } from "./CanvasRulers";
+import { CanvasCrosshairRulers } from "./CanvasCrosshairRulers";
+import { computeLabelGridLayout } from "../utils/labelGrid";
 import {
   RULER_SIZE_PX,
   displayToWorldCoord,
@@ -565,12 +567,11 @@ export function CanvasWorkspace() {
   const hudExtraRef = useRef<HTMLDivElement | null>(null);
   const hudInteractionActiveRef = useRef(false);
   const hoveredShapeIdRef = useRef<string | null>(null);
-  const [draggingNewGuide, setDraggingNewGuide] = useState<{
-    axis: "x" | "y";
-    worldMm: number;
-    viewportPx: number;
-    overRuler: boolean;
-  } | null>(null);
+  const [draggingNewGuide, setDraggingNewGuide] = useState<
+    | { axis: "x" | "y"; worldMm: number; viewportPx: number; overRuler: boolean }
+    | { axis: "xy"; worldMmX: number; worldMmY: number; viewportPxX: number; viewportPxY: number; overRuler: boolean }
+    | null
+  >(null);
   const [editingGuide, setEditingGuide] = useState<{
     id: string;
     axis: "x" | "y";
@@ -704,10 +705,15 @@ export function CanvasWorkspace() {
     arcFixedRadiusMm,
     joinToleranceMm,
     guides,
+    crosshairRulers,
     showRulers,
     showGuides,
     guidesLocked,
     addGuide,
+    addCrosshairRuler,
+    updateCrosshairRuler,
+    removeCrosshairRuler,
+    clearCrosshairRulers,
     updateGuide,
     removeGuide,
     clearGuides,
@@ -768,6 +774,8 @@ export function CanvasWorkspace() {
     openCutSettings,
     previewOverlayPaths,
     workspaceMaterial,
+    labelGrid,
+    setLabelGrid,
     materialPreviewMode,
     setMaterialPreviewMode,
     materialPreviewFlipH,
@@ -1234,6 +1242,11 @@ export function CanvasWorkspace() {
         if (k === "r") {
           e.preventDefault();
           setShowRulers(!showRulers);
+          return;
+        }
+        if (k === "l" && e.shiftKey) {
+          e.preventDefault();
+          setLabelGrid({ enabled: !labelGrid.enabled });
           return;
         }
         if (k === "c") {
@@ -1712,6 +1725,8 @@ export function CanvasWorkspace() {
     size.height,
     showRulers,
     setShowRulers,
+    labelGrid.enabled,
+    setLabelGrid,
   ]);
 
   const selectedSet = useMemo(() => new Set(selectedShapeIds), [selectedShapeIds]);
@@ -1722,6 +1737,55 @@ export function CanvasWorkspace() {
     if (unlocked.length === 0) return null;
     return getSelectionBounds(unlocked);
   }, [selectedShapeIds.length, shapes, selectedSet]);
+
+  const designLabelSheetBounds = useMemo(
+    () =>
+      workspaceMaterial.enabled
+        ? matBounds
+        : { minX: 0, minY: 0, maxX: workWidthMm, maxY: workHeightMm, width: workWidthMm, height: workHeightMm },
+    [workspaceMaterial.enabled, matBounds, workWidthMm, workHeightMm],
+  );
+
+  const designLabelLayout = useMemo(
+    () =>
+      labelGrid.enabled
+        ? computeLabelGridLayout(designLabelSheetBounds.width, designLabelSheetBounds.height, labelGrid)
+        : null,
+    [labelGrid, designLabelSheetBounds.width, designLabelSheetBounds.height],
+  );
+
+  const allSnapGuides = useMemo(() => {
+    const out = [...guides];
+    for (const r of crosshairRulers) {
+      out.push({ id: `${r.id}-x`, axis: "x", posMm: r.xMm });
+      out.push({ id: `${r.id}-y`, axis: "y", posMm: r.yMm });
+    }
+    if (designLabelLayout && labelGrid.snapToCells && designLabelLayout.activeCount > 0) {
+      const seenX = new Set<number>();
+      const seenY = new Set<number>();
+      for (const cell of designLabelLayout.cells) {
+        if (cell.disabled) continue;
+        const wx = Math.round((designLabelSheetBounds.minX + cell.cxMm) * 100) / 100;
+        const wy = Math.round((designLabelSheetBounds.maxY - cell.cyMm) * 100) / 100;
+        if (!seenX.has(wx)) {
+          seenX.add(wx);
+          out.push({ id: `lg-x-${cell.col}`, axis: "x", posMm: wx });
+        }
+        if (!seenY.has(wy)) {
+          seenY.add(wy);
+          out.push({ id: `lg-y-${cell.row}`, axis: "y", posMm: wy });
+        }
+      }
+    }
+    return out;
+  }, [
+    guides,
+    crosshairRulers,
+    designLabelLayout,
+    labelGrid.snapToCells,
+    designLabelSheetBounds.minX,
+    designLabelSheetBounds.maxY,
+  ]);
 
   const rulerSelectionBounds = useMemo(() => {
     const ids = selectedShapeIds.length > 0 ? selectedShapeIds : selectedShapeId ? [selectedShapeId] : [];
@@ -1751,12 +1815,29 @@ export function CanvasWorkspace() {
         const worldMm = snapGuideMm(rawMm, snap.gridMm, ev.shiftKey);
         const viewportPx = worldMmToViewportX(worldMm, stagePos.x, scale);
         setDraggingNewGuide({ axis, worldMm, viewportPx, overRuler: relX < 0 });
-      } else {
+      } else if (axis === "y") {
         const relY = ev.clientY - rect.top;
         const rawMm = viewportYToWorldMm(relY, stagePos.y, scale, workHeightMm);
         const worldMm = snapGuideMm(rawMm, snap.gridMm, ev.shiftKey);
         const viewportPx = worldMmToViewportY(worldMm, stagePos.y, scale, workHeightMm);
         setDraggingNewGuide({ axis, worldMm, viewportPx, overRuler: relY < 0 });
+      } else {
+        const relX = ev.clientX - rect.left;
+        const relY = ev.clientY - rect.top;
+        const rawMmX = viewportXToWorldMm(relX, stagePos.x, scale);
+        const rawMmY = viewportYToWorldMm(relY, stagePos.y, scale, workHeightMm);
+        const worldMmX = snapGuideMm(rawMmX, snap.gridMm, ev.shiftKey);
+        const worldMmY = snapGuideMm(rawMmY, snap.gridMm, ev.shiftKey);
+        const viewportPxX = worldMmToViewportX(worldMmX, stagePos.x, scale);
+        const viewportPxY = worldMmToViewportY(worldMmY, stagePos.y, scale, workHeightMm);
+        setDraggingNewGuide({
+          axis: "xy",
+          worldMmX,
+          worldMmY,
+          viewportPxX,
+          viewportPxY,
+          overRuler: relX < 0 || relY < 0,
+        });
       }
     };
     const onUp = (ev: MouseEvent) => {
@@ -1770,7 +1851,7 @@ export function CanvasWorkspace() {
             if (!showGuides) setShowGuides(true);
             addGuide("x", Math.max(-workWidthMm, Math.min(workWidthMm * 2, worldMm)));
           }
-        } else {
+        } else if (axis === "y") {
           const relY = ev.clientY - rect.top;
           if (relY >= 0) {
             const rawMm = viewportYToWorldMm(relY, stagePos.y, scale, workHeightMm);
@@ -1778,17 +1859,37 @@ export function CanvasWorkspace() {
             if (!showGuides) setShowGuides(true);
             addGuide("y", Math.max(-workHeightMm, Math.min(workHeightMm * 2, worldMm)));
           }
+        } else {
+          const relX = ev.clientX - rect.left;
+          const relY = ev.clientY - rect.top;
+          if (relX >= 0 && relY >= 0) {
+            const rawMmX = viewportXToWorldMm(relX, stagePos.x, scale);
+            const rawMmY = viewportYToWorldMm(relY, stagePos.y, scale, workHeightMm);
+            const worldMmX = snapGuideMm(rawMmX, snap.gridMm, ev.shiftKey);
+            const worldMmY = snapGuideMm(rawMmY, snap.gridMm, ev.shiftKey);
+            const clampedX = Math.max(-workWidthMm, Math.min(workWidthMm * 2, worldMmX));
+            const clampedY = Math.max(-workHeightMm, Math.min(workHeightMm * 2, worldMmY));
+            if (!showGuides) setShowGuides(true);
+            addCrosshairRuler(clampedX, clampedY);
+          }
         }
       }
       setDraggingNewGuide(null);
     };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        setDraggingNewGuide(null);
+      }
+    };
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
+    window.addEventListener("keydown", onKeyDown);
     return () => {
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("keydown", onKeyDown);
     };
-  }, [draggingNewGuide?.axis, stagePos.x, stagePos.y, scale, workWidthMm, workHeightMm, snap.gridMm, showGuides, setShowGuides, addGuide]);
+  }, [draggingNewGuide?.axis, stagePos.x, stagePos.y, scale, workWidthMm, workHeightMm, snap.gridMm, showGuides, setShowGuides, addGuide, addCrosshairRuler]);
 
   const handleStartGuideDrag = useCallback(
     (axis: "x" | "y", clientX: number, clientY: number) => {
@@ -1803,6 +1904,26 @@ export function CanvasWorkspace() {
         const worldMm = viewportYToWorldMm(relY, stagePos.y, scale, workHeightMm);
         setDraggingNewGuide({ axis, worldMm, viewportPx: relY, overRuler: relY < 0 });
       }
+    },
+    [stagePos.x, stagePos.y, scale, workHeightMm],
+  );
+
+  const handleStartCrossGuideDrag = useCallback(
+    (clientX: number, clientY: number) => {
+      const rect = containerRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const relX = clientX - rect.left;
+      const relY = clientY - rect.top;
+      const worldMmX = viewportXToWorldMm(relX, stagePos.x, scale);
+      const worldMmY = viewportYToWorldMm(relY, stagePos.y, scale, workHeightMm);
+      setDraggingNewGuide({
+        axis: "xy",
+        worldMmX,
+        worldMmY,
+        viewportPxX: relX,
+        viewportPxY: relY,
+        overRuler: relX < 0 || relY < 0,
+      });
     },
     [stagePos.x, stagePos.y, scale, workHeightMm],
   );
@@ -3643,7 +3764,7 @@ export function CanvasWorkspace() {
               .filter((o) => o.id !== shape.id && visibleIds.has(o.layerId))
               .map((o) => getShapeBounds(o));
             const tolMm = Math.max(0.8, 6 / (PX_PER_MM * scale));
-            const res = computeSmartGuides(dragB, others, workWidthMm, workHeightMm, tolMm, showGuides ? guides : undefined);
+            const res = computeSmartGuides(dragB, others, workWidthMm, workHeightMm, tolMm, showGuides ? allSnapGuides : undefined);
             if (Math.abs(res.dx) > 1e-4 || Math.abs(res.dy) > 1e-4) {
               node.position({
                 x: mmToCanvasX(curCx + res.dx),
@@ -4003,7 +4124,7 @@ export function CanvasWorkspace() {
           .filter((o) => o.id !== shape.id && visibleIds.has(o.layerId))
           .map((o) => getShapeBounds(o));
         const tolMm = Math.max(0.8, 6 / (PX_PER_MM * scale));
-        const res = computeSmartGuides(dragB, others, workWidthMm, workHeightMm, tolMm, showGuides ? guides : undefined);
+        const res = computeSmartGuides(dragB, others, workWidthMm, workHeightMm, tolMm, showGuides ? allSnapGuides : undefined);
         if (Math.abs(res.dx) > 1e-4 || Math.abs(res.dy) > 1e-4) {
           node.position({
             x: mmToCanvasX(curCx + res.dx),
@@ -5097,6 +5218,7 @@ export function CanvasWorkspace() {
               showGuides={showGuides}
               guidesLocked={guidesLocked}
               guidesCount={guides.length}
+              crosshairRulersCount={crosshairRulers.length}
               onHideRulers={() => setShowRulers(false)}
               onToggleShowGuides={() => setShowGuides(!showGuides)}
               onToggleLockGuides={() => setGuidesLocked(!guidesLocked)}
@@ -5105,6 +5227,8 @@ export function CanvasWorkspace() {
                 addGuide(axis, axis === "x" ? workWidthMm / 2 : workHeightMm / 2);
               }}
               onClearGuides={clearGuides}
+              onClearCrosshairRulers={clearCrosshairRulers}
+              onStartCrossGuideDrag={handleStartCrossGuideDrag}
             />
             <HorizontalRuler
               width={size.width}
@@ -5867,6 +5991,102 @@ export function CanvasWorkspace() {
                   />
                 );
               })}
+
+            {/* Dinamik Etiket / Kağıt Bölümleme Kılavuzları (Baskıya / Kesime Dahil Edilmez) */}
+            {labelGrid.enabled && designLabelLayout && designLabelLayout.cells.length > 0 && (
+              <Shape
+                listening={false}
+                perfectDrawEnabled={false}
+                sceneFunc={(ctx) => {
+                  const raw = ctx._context;
+                  const invScale = 1 / Math.max(1e-6, scale);
+                  const radPx = Math.max(0, labelGrid.cornerRadiusMm * PX_PER_MM);
+                  const safePx = Math.max(0, labelGrid.safeMarginMm * PX_PER_MM);
+                  const drawRoundRect = (x: number, y: number, w: number, h: number, r: number) => {
+                    const rr = Math.min(r, w * 0.5, h * 0.5);
+                    raw.beginPath();
+                    if (rr > 0.25) {
+                      raw.moveTo(x + rr, y);
+                      raw.lineTo(x + w - rr, y);
+                      raw.quadraticCurveTo(x + w, y, x + w, y + rr);
+                      raw.lineTo(x + w, y + h - rr);
+                      raw.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+                      raw.lineTo(x + rr, y + h);
+                      raw.quadraticCurveTo(x, y + h, x, y + h - rr);
+                      raw.lineTo(x, y + rr);
+                      raw.quadraticCurveTo(x, y, x + rr, y);
+                      raw.closePath();
+                    } else {
+                      raw.rect(x, y, w, h);
+                    }
+                  };
+
+                  raw.save();
+                  for (const cell of designLabelLayout.cells) {
+                    const cx = mmToCanvasX(designLabelSheetBounds.minX + cell.xMm);
+                    const cy = mmToCanvasY(designLabelSheetBounds.maxY - cell.yMm, workHeightMm);
+                    const cw = cell.widthMm * PX_PER_MM;
+                    const ch = cell.heightMm * PX_PER_MM;
+
+                    if (cell.disabled) {
+                      drawRoundRect(cx, cy, cw, ch, radPx);
+                      raw.fillStyle = "rgba(148,163,184,0.22)";
+                      raw.fill();
+                    }
+
+                    // Outer label boundary
+                    raw.setLineDash([4 * invScale, 3 * invScale]);
+                    raw.strokeStyle = cell.disabled ? "rgba(148,163,184,0.6)" : "rgba(147,51,234,0.72)";
+                    raw.lineWidth = 1.1 * invScale;
+                    drawRoundRect(cx, cy, cw, ch, radPx);
+                    raw.stroke();
+
+                    // Inner safe margin
+                    if (!cell.disabled && safePx > 0.2 && cw > safePx * 2 + 2 && ch > safePx * 2 + 2) {
+                      raw.setLineDash([2 * invScale, 2.5 * invScale]);
+                      raw.strokeStyle = "rgba(6,182,212,0.52)";
+                      raw.lineWidth = 0.85 * invScale;
+                      drawRoundRect(
+                        cx + safePx,
+                        cy + safePx,
+                        cw - safePx * 2,
+                        ch - safePx * 2,
+                        Math.max(0, radPx - safePx),
+                      );
+                      raw.stroke();
+                    }
+
+                    // Subtle cell index when large enough on screen
+                    if (cw * scale >= 26 && ch * scale >= 18) {
+                      raw.setLineDash([]);
+                      raw.font = `${9 * invScale}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+                      raw.textBaseline = "top";
+                      raw.textAlign = "left";
+                      raw.fillStyle = cell.disabled ? "rgba(148,163,184,0.65)" : "rgba(147,51,234,0.7)";
+                      raw.fillText(String(cell.index), cx + 3 * invScale, cy + 2.5 * invScale);
+                    }
+                  }
+                  raw.restore();
+                }}
+              />
+            )}
+
+            {showGuides && crosshairRulers.length > 0 && (
+              <CanvasCrosshairRulers
+                rulers={crosshairRulers}
+                locked={guidesLocked}
+                stagePos={stagePos}
+                scale={scale}
+                viewportWidth={size.width}
+                viewportHeight={size.height}
+                workWidthMm={workWidthMm}
+                workHeightMm={workHeightMm}
+                gridMm={snap.gridMm}
+                containerRef={containerRef}
+                onUpdate={updateCrosshairRuler}
+                onRemove={removeCrosshairRuler}
+              />
+            )}
 
             {/* Manuel Tutma Köprüleri (Manual Tabs) — tıklama ile sil, sürükleme ile konturda kaydır */}
             {shapes.map((sh) => {
@@ -6665,7 +6885,31 @@ export function CanvasWorkspace() {
         {/* Cetvelden sürüklenerek oluşturulan kılavuz önizlemesi */}
         {draggingNewGuide && !draggingNewGuide.overRuler && (
           <div className="pointer-events-none absolute inset-0 z-30 overflow-hidden">
-            {draggingNewGuide.axis === "x" ? (
+            {draggingNewGuide.axis === "xy" ? (
+              <>
+                <div
+                  className="absolute top-0 bottom-0 border-l border-dashed border-cyan-400"
+                  style={{ left: draggingNewGuide.viewportPxX }}
+                />
+                <div
+                  className="absolute left-0 right-0 border-t border-dashed border-cyan-400"
+                  style={{ top: draggingNewGuide.viewportPxY }}
+                />
+                <div
+                  className="absolute w-2 h-2 -ml-1 -mt-1 rounded-full bg-cyan-400"
+                  style={{ left: draggingNewGuide.viewportPxX, top: draggingNewGuide.viewportPxY }}
+                />
+                <div
+                  className="absolute rounded bg-panel/95 border border-cyan-400 px-1.5 py-0.5 text-[10px] font-mono text-text shadow whitespace-nowrap"
+                  style={{
+                    left: Math.min(size.width - 140, Math.max(4, draggingNewGuide.viewportPxX + 8)),
+                    top: Math.min(size.height - 28, Math.max(4, draggingNewGuide.viewportPxY + 8)),
+                  }}
+                >
+                  X {formatRulerLabel(worldToDisplayCoord(draggingNewGuide.worldMmX, workWidthMm, originFlipX))} · Y {formatRulerLabel(worldToDisplayCoord(draggingNewGuide.worldMmY, workHeightMm, originFlipY))} mm
+                </div>
+              </>
+            ) : draggingNewGuide.axis === "x" ? (
               <>
                 <div
                   className="absolute top-0 bottom-0 border-l border-dashed border-cyan-400"

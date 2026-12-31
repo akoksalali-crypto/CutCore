@@ -22,7 +22,9 @@ import {
 } from "lucide-react";
 import { createShapeId, useAppStore } from "../store/useAppStore";
 import { errorToText, tauriApi } from "../services/tauriApi";
-import { buildVectorShapeFromPolylines, shapeToWorldPolylines } from "../utils/cadGeometry";
+import { buildVectorShapeFromPolylines, getSelectionBounds, remapShapeBounds, shapeToWorldPolylines, translateShape } from "../utils/cadGeometry";
+import { assignDesignsToLabelCells, computeFitScaleForCell, computeLabelGridLayout, findNearestLabelCell, type LabelFillOrder } from "../utils/labelGrid";
+import { LabelGridPanel } from "./LabelGridPanel";
 import { computeCroppedWorldTransform } from "../utils/imageCrop";
 import {
   MASK_SHAPE_PRESETS,
@@ -67,6 +69,8 @@ export function CutCoreRightPanel() {
     setMachineSettings,
     workspaceMaterial,
     setWorkspaceMaterial,
+    labelGrid,
+    commitAtomicCanvasState,
     materialPreviewMode,
     setMaterialPreviewMode,
     setActiveWorkspaceTab,
@@ -88,6 +92,7 @@ export function CutCoreRightPanel() {
   } = useAppStore();
 
   const [focusedLayerId, setFocusedLayerId] = useState<string>("layer-cut");
+  const [labelFillOrder, setLabelFillOrder] = useState<LabelFillOrder>("block");
   const [stickerCutMode, setStickerCutMode] = useState<StickerCutMode>("kiss_die");
   const [stickerBorderMm, setStickerBorderMm] = useState(2.0);
   const [stickerDieExtraMm, setStickerDieExtraMm] = useState(2.0);
@@ -214,6 +219,160 @@ export function CutCoreRightPanel() {
     () => resolveMaterialBoundsMm(workspaceMaterial, workWidthMm, workHeightMm),
     [workspaceMaterial, workWidthMm, workHeightMm],
   );
+
+  const labelSheetBounds = useMemo(
+    () =>
+      workspaceMaterial.enabled
+        ? matBounds
+        : { minX: 0, minY: 0, maxX: workWidthMm, maxY: workHeightMm, width: workWidthMm, height: workHeightMm },
+    [workspaceMaterial.enabled, matBounds, workWidthMm, workHeightMm],
+  );
+
+  const labelLayout = useMemo(
+    () => computeLabelGridLayout(labelSheetBounds.width, labelSheetBounds.height, labelGrid),
+    [labelSheetBounds.width, labelSheetBounds.height, labelGrid],
+  );
+
+  const activeSelectionIds = useMemo(
+    () => (selectedShapeIds.length > 0 ? selectedShapeIds : selectedShapeId ? [selectedShapeId] : []),
+    [selectedShapeIds, selectedShapeId],
+  );
+
+  const getUnlockedSelection = () => {
+    const idSet = new Set(activeSelectionIds);
+    return shapes.filter((sh) => idSet.has(sh.id) && !sh.locked);
+  };
+
+  const handleCenterInLabelCell = () => {
+    const sel = getUnlockedSelection();
+    if (sel.length === 0 || labelLayout.activeCount === 0) return;
+    const bounds = getSelectionBounds(sel);
+    if (!bounds) return;
+    const selCx = (bounds.minX + bounds.maxX) * 0.5;
+    const selCy = (bounds.minY + bounds.maxY) * 0.5;
+    const target =
+      findNearestLabelCell(selCx - labelSheetBounds.minX, labelSheetBounds.maxY - selCy, labelLayout) ??
+      labelLayout.cells.find((c) => !c.disabled) ??
+      null;
+    if (!target) return;
+    const dx = labelSheetBounds.minX + target.cxMm - selCx;
+    const dy = labelSheetBounds.maxY - target.cyMm - selCy;
+    if (Math.abs(dx) < 1e-4 && Math.abs(dy) < 1e-4) return;
+    const idSet = new Set(sel.map((s) => s.id));
+    const nextShapes = shapes.map((sh) => (idSet.has(sh.id) ? translateShape(sh, dx, dy) : sh));
+    commitAtomicCanvasState(nextShapes, layers, activeSelectionIds);
+    pushToast("info", `Seçim #${target.index} etiket hücresine ortalandı.`);
+  };
+
+  const handleFitToLabelCell = () => {
+    const sel = getUnlockedSelection();
+    if (sel.length === 0 || labelLayout.activeCount === 0) return;
+    const bounds = getSelectionBounds(sel);
+    if (!bounds) return;
+    const oldW = bounds.maxX - bounds.minX;
+    const oldH = bounds.maxY - bounds.minY;
+    if (oldW < 1e-4 || oldH < 1e-4) return;
+    const selCx = (bounds.minX + bounds.maxX) * 0.5;
+    const selCy = (bounds.minY + bounds.maxY) * 0.5;
+    const target =
+      findNearestLabelCell(selCx - labelSheetBounds.minX, labelSheetBounds.maxY - selCy, labelLayout) ??
+      labelLayout.cells.find((c) => !c.disabled) ??
+      null;
+    if (!target) return;
+    const fitScale = computeFitScaleForCell(
+      oldW,
+      oldH,
+      labelGrid.cellWidthMm,
+      labelGrid.cellHeightMm,
+      labelGrid.safeMarginMm,
+    );
+    const newW = oldW * fitScale;
+    const newH = oldH * fitScale;
+    const targetCx = labelSheetBounds.minX + target.cxMm;
+    const targetCy = labelSheetBounds.maxY - target.cyMm;
+    const newBounds = {
+      minX: targetCx - newW * 0.5,
+      maxX: targetCx + newW * 0.5,
+      minY: targetCy - newH * 0.5,
+      maxY: targetCy + newH * 0.5,
+    };
+    const idSet = new Set(sel.map((s) => s.id));
+    const nextShapes = shapes.map((sh) => (idSet.has(sh.id) ? remapShapeBounds(sh, bounds, newBounds) : sh));
+    commitAtomicCanvasState(nextShapes, layers, activeSelectionIds);
+    pushToast("success", `Seçim #${target.index} etiket hücresine sığdırıldı.`);
+  };
+
+  const selectedDesignUnits = useMemo(() => {
+    const idSet = new Set(activeSelectionIds);
+    const unlocked = shapes.filter((sh) => idSet.has(sh.id) && !sh.locked);
+    const buckets = new Map<string, typeof shapes>();
+    const order: string[] = [];
+    for (const sh of unlocked) {
+      const key = sh.groupId ? `g:${sh.groupId}` : `s:${sh.id}`;
+      if (!buckets.has(key)) {
+        buckets.set(key, []);
+        order.push(key);
+      }
+      buckets.get(key)!.push(sh);
+    }
+    return order.map((k) => buckets.get(k)!);
+  }, [shapes, activeSelectionIds]);
+
+  const handleFillAllLabelCells = () => {
+    if (selectedDesignUnits.length === 0) return;
+    const activeCells = labelLayout.cells.filter((c) => !c.disabled);
+    if (activeCells.length === 0) return;
+
+    const assignments = assignDesignsToLabelCells(
+      activeCells.length,
+      selectedDesignUnits.length,
+      labelFillOrder,
+    );
+
+    const movedById = new Map<string, (typeof shapes)[number]>();
+    const clones: typeof shapes = [];
+    const usedUnits = new Set<number>();
+
+    for (let cellIdx = 0; cellIdx < activeCells.length; cellIdx += 1) {
+      const unitIdx = assignments[cellIdx];
+      const unit = selectedDesignUnits[unitIdx];
+      const uBounds = getSelectionBounds(unit);
+      if (!uBounds) continue;
+      const cell = activeCells[cellIdx];
+      const uCx = (uBounds.minX + uBounds.maxX) * 0.5;
+      const uCy = (uBounds.minY + uBounds.maxY) * 0.5;
+      const dx = labelSheetBounds.minX + cell.cxMm - uCx;
+      const dy = labelSheetBounds.maxY - cell.cyMm - uCy;
+
+      if (!usedUnits.has(unitIdx)) {
+        usedUnits.add(unitIdx);
+        for (const sh of unit) {
+          movedById.set(sh.id, translateShape(sh, dx, dy));
+        }
+      } else {
+        const newGroupId = unit.length > 1 ? createShapeId("lblgrp") : undefined;
+        for (const sh of unit) {
+          const moved = translateShape(sh, dx, dy);
+          clones.push({
+            ...moved,
+            id: createShapeId(sh.type),
+            ...(newGroupId ? { groupId: newGroupId } : { groupId: undefined }),
+          });
+        }
+      }
+    }
+
+    const baseShapes = shapes.map((sh) => movedById.get(sh.id) ?? sh);
+    commitAtomicCanvasState([...baseShapes, ...clones], layers, activeSelectionIds);
+    if (usedUnits.size > 1) {
+      pushToast(
+        "success",
+        `${usedUnits.size} farklı tasarım ${activeCells.length} etiket hücresine dağıtıldı (${labelFillOrder === "block" ? "Eşit Blok" : "Sırayla"}).`,
+      );
+    } else {
+      pushToast("success", `${activeCells.length} etiket hücresi dolduruldu.`);
+    }
+  };
 
   const matOverflow = useMemo(() => {
     if (!workspaceMaterial.enabled || shapes.length === 0) {
@@ -600,6 +759,20 @@ export function CutCoreRightPanel() {
             <Eye className="w-3.5 h-3.5" />
             <span>{materialPreviewMode ? "Önizlemeden Çık" : "Malzeme Önizleme (Proof)"}</span>
           </button>
+
+          {/* Dinamik Etiket / Kağıt Bölümleme (Baskıya / kesime girmez) */}
+          <LabelGridPanel
+            sheetWidthMm={labelSheetBounds.width}
+            sheetHeightMm={labelSheetBounds.height}
+            sheetLabel={workspaceMaterial.enabled ? "Seçili Malzeme" : "Çalışma Alanı"}
+            hasSelection={activeSelectionIds.length > 0}
+            onCenterInCell={handleCenterInLabelCell}
+            onFitToCell={handleFitToLabelCell}
+            onFillAllCells={handleFillAllLabelCells}
+            selectedDesignCount={selectedDesignUnits.length}
+            fillOrder={labelFillOrder}
+            onChangeFillOrder={setLabelFillOrder}
+          />
         </div>
 
         <div className="grid grid-cols-2 gap-1.5 pt-0.5">

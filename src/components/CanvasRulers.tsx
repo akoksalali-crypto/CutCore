@@ -17,25 +17,40 @@ interface RulerCornerProps {
   showGuides: boolean;
   guidesLocked: boolean;
   guidesCount: number;
+  crosshairRulersCount: number;
   onHideRulers: () => void;
   onToggleShowGuides: () => void;
   onToggleLockGuides: () => void;
   onAddCenterGuide: (axis: "x" | "y") => void;
   onClearGuides: () => void;
+  onClearCrosshairRulers: () => void;
+  onStartCrossGuideDrag: (clientX: number, clientY: number) => void;
 }
 
 export function RulerCorner({
   showGuides,
   guidesLocked,
   guidesCount,
+  crosshairRulersCount,
   onHideRulers,
   onToggleShowGuides,
   onToggleLockGuides,
   onAddCenterGuide,
   onClearGuides,
+  onClearCrosshairRulers,
+  onStartCrossGuideDrag,
 }: RulerCornerProps) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const suppressClickRef = useRef(false);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -59,9 +74,43 @@ export function RulerCorner({
     <div ref={rootRef} className="relative select-none" style={{ width: RULER_SIZE_PX, height: RULER_SIZE_PX }}>
       <button
         type="button"
-        onClick={() => setOpen((v) => !v)}
-        title="Cetvel & Kılavuz Menüsü (Ctrl+R: Cetvelleri Göster/Gizle)"
-        className="w-full h-full bg-panel-alt border-r border-b border-border flex items-center justify-center text-[8px] font-mono font-semibold text-muted hover:text-text hover:bg-surface"
+        onMouseDown={(e) => {
+          if (e.button !== 0) return;
+          suppressClickRef.current = false;
+          dragCleanupRef.current?.();
+          const startX = e.clientX;
+          const startY = e.clientY;
+          const cleanup = () => {
+            window.removeEventListener("mousemove", onMove);
+            window.removeEventListener("mouseup", onUp);
+            if (dragCleanupRef.current === cleanup) {
+              dragCleanupRef.current = null;
+            }
+          };
+          const onMove = (ev: MouseEvent) => {
+            if (Math.hypot(ev.clientX - startX, ev.clientY - startY) >= 4) {
+              cleanup();
+              suppressClickRef.current = true;
+              setOpen(false);
+              onStartCrossGuideDrag(ev.clientX, ev.clientY);
+            }
+          };
+          const onUp = () => {
+            cleanup();
+          };
+          dragCleanupRef.current = cleanup;
+          window.addEventListener("mousemove", onMove);
+          window.addEventListener("mouseup", onUp);
+        }}
+        onClick={() => {
+          if (suppressClickRef.current) {
+            suppressClickRef.current = false;
+            return;
+          }
+          setOpen((v) => !v);
+        }}
+        title="Tıkla: Cetvel & Kılavuz Menüsü | Sürükle: Ölçümlü Artı Cetvel Bırak (Shift: ızgaraya kilitle)"
+        className="w-full h-full bg-panel-alt border-r border-b border-border flex items-center justify-center text-[8px] font-mono font-semibold text-muted hover:text-text hover:bg-surface cursor-crosshair"
       >
         mm
       </button>
@@ -80,7 +129,7 @@ export function RulerCorner({
               {showGuides ? <EyeOff className="w-3.5 h-3.5 text-muted" /> : <Eye className="w-3.5 h-3.5 text-accent" />}
               {showGuides ? "Kılavuzları Gizle" : "Kılavuzları Göster"}
             </span>
-            <span className="font-mono text-[10px] text-muted">{guidesCount}</span>
+            <span className="font-mono text-[10px] text-muted">{guidesCount + crosshairRulersCount}</span>
           </button>
 
           <button
@@ -129,6 +178,22 @@ export function RulerCorner({
           >
             <Trash2 className="w-3.5 h-3.5" />
             <span>Tüm Kılavuzları Temizle</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={crosshairRulersCount === 0}
+            onClick={() => {
+              onClearCrosshairRulers();
+              setOpen(false);
+            }}
+            className="w-full px-2.5 py-1.5 hover:bg-surface flex items-center justify-between text-danger disabled:opacity-40"
+          >
+            <span className="flex items-center gap-1.5">
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Tuval Cetvellerini Temizle</span>
+            </span>
+            <span className="font-mono text-[10px]">{crosshairRulersCount}</span>
           </button>
 
           <div className="my-1 border-t border-border" />

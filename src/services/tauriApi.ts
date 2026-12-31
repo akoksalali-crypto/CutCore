@@ -724,15 +724,18 @@ export const tauriApi = {
     pageWidthMm: number;
     pageHeightMm: number;
     markInsetMm: number;
+    markBottomInsetMm?: number;
     markLengthMm: number;
     markThicknessMm: number;
     compactMarks: boolean;
     markStyle?: "silhouette_3" | "four_corner";
     bleedMm: number;
-    placementMode?: "center" | "top_left";
+    placementMode?: "preserve" | "center" | "top_left";
     offsetXMm?: number;
     offsetYMm?: number;
     shapeOffsets?: Record<string, [number, number]>;
+    sheetOriginXMm?: number;
+    sheetOriginTopYMm?: number;
     hideCutLinesOnPrint?: boolean;
     pixelBleedEnabled?: boolean;
     shapes: CanvasShape[];
@@ -785,15 +788,18 @@ export const tauriApi = {
       pageWidthMm: number;
       pageHeightMm: number;
       markInsetMm: number;
+      markBottomInsetMm?: number;
       markLengthMm: number;
       markThicknessMm: number;
       compactMarks: boolean;
       markStyle?: "silhouette_3" | "four_corner";
       bleedMm: number;
-      placementMode?: "center" | "top_left";
+      placementMode?: "preserve" | "center" | "top_left";
       offsetXMm?: number;
       offsetYMm?: number;
       shapeOffsets?: Record<string, [number, number]>;
+      sheetOriginXMm?: number;
+      sheetOriginTopYMm?: number;
       hideCutLinesOnPrint?: boolean;
       pixelBleedEnabled?: boolean;
       shapes: CanvasShape[];
@@ -1161,6 +1167,8 @@ export const tauriApi = {
     invoke<void>("sync_tray_status", { statusText, tooltipText }),
 
   openDataFolder: () => invoke<string>("open_data_folder"),
+
+  openFileInSystem: (path: string) => invoke<void>("open_file_in_system", { path }),
 
   quitAppConfirmed: () => invoke<void>("quit_app_confirmed"),
 

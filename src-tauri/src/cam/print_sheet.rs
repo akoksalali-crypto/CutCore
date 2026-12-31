@@ -76,6 +76,8 @@ pub struct PrintSheetRequest {
     pub page_height_mm: f64,
     #[serde(default = "default_inset")]
     pub mark_inset_mm: f64,
+    #[serde(default)]
+    pub mark_bottom_inset_mm: Option<f64>,
     #[serde(default = "default_mark_len")]
     pub mark_length_mm: f64,
     #[serde(default = "default_mark_thick")]
@@ -94,6 +96,10 @@ pub struct PrintSheetRequest {
     pub offset_y_mm: f64,
     #[serde(default)]
     pub shape_offsets: HashMap<String, [f64; 2]>,
+    #[serde(default)]
+    pub sheet_origin_x_mm: Option<f64>,
+    #[serde(default)]
+    pub sheet_origin_top_y_mm: Option<f64>,
     #[serde(default)]
     pub hide_cut_lines_on_print: bool,
     #[serde(default)]
@@ -400,6 +406,11 @@ fn prepare_sheet(req: &PrintSheetRequest, build_data_urls: bool) -> Result<Prepa
     }
     let min_side = page_w.min(page_h);
     let inset = req.mark_inset_mm.clamp(2.0, min_side / 3.0);
+    let bottom_inset = req
+        .mark_bottom_inset_mm
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(2.0, 120.0))
+        .unwrap_or(inset);
     let thick = req.mark_thickness_mm.clamp(0.2, 5.0);
     let max_arm = (min_side - 2.0 * inset) * 0.45;
     let arm = req.mark_length_mm.clamp(3.0, max_arm.max(3.0));
@@ -516,28 +527,43 @@ fn prepare_sheet(req: &PrintSheetRequest, build_data_urls: bool) -> Result<Prepa
     let avail_x0 = inset + pad;
     let avail_y0 = inset + pad;
     let avail_x1 = (page_w - inset - thick - ART_GAP_MM - bleed).max(avail_x0 + 1.0);
-    let avail_y1 = (page_h - inset - thick - ART_GAP_MM - bleed).max(avail_y0 + 1.0);
+    let avail_y1 = (page_h - bottom_inset - thick - ART_GAP_MM - bleed).max(avail_y0 + 1.0);
     let avail_w = avail_x1 - avail_x0;
     let avail_h = avail_y1 - avail_y0;
 
-    let fit_scale = (avail_w / art_w).min(avail_h / art_h).min(1.0);
+    let preserve_canvas = req.placement_mode == "preserve";
+    let fit_scale = if preserve_canvas {
+        1.0
+    } else {
+        (avail_w / art_w).min(avail_h / art_h).min(1.0)
+    };
     let drawn_w = art_w * fit_scale;
     let drawn_h = art_h * fit_scale;
 
-    let (base_x, base_y) = if req.placement_mode == "top_left" {
-        (avail_x0, avail_y0)
-    } else {
-        (
-            avail_x0 + (avail_w - drawn_w) * 0.5,
-            avail_y0 + (avail_h - drawn_h) * 0.5,
-        )
-    };
-    let max_global_x = (avail_x1 - drawn_w).max(avail_x0);
-    let max_global_y = (avail_y1 - drawn_h).max(avail_y0);
-    let off_x = (base_x + if req.offset_x_mm.is_finite() { req.offset_x_mm } else { 0.0 })
-        .clamp(avail_x0, max_global_x);
-    let off_y = (base_y + if req.offset_y_mm.is_finite() { req.offset_y_mm } else { 0.0 })
-        .clamp(avail_y0, max_global_y);
+    let (ref_min_x, ref_max_y, off_x, off_y, clamp_x0, clamp_y0, clamp_x1, clamp_y1) =
+        if preserve_canvas {
+            let rx = req.sheet_origin_x_mm.filter(|v| v.is_finite()).unwrap_or(0.0);
+            let ry = req.sheet_origin_top_y_mm.filter(|v| v.is_finite()).unwrap_or(page_h);
+            let ox = if req.offset_x_mm.is_finite() { req.offset_x_mm } else { 0.0 };
+            let oy = if req.offset_y_mm.is_finite() { req.offset_y_mm } else { 0.0 };
+            (rx, ry, ox, oy, 0.0, 0.0, page_w, page_h)
+        } else {
+            let (base_x, base_y) = if req.placement_mode == "top_left" {
+                (avail_x0, avail_y0)
+            } else {
+                (
+                    avail_x0 + (avail_w - drawn_w) * 0.5,
+                    avail_y0 + (avail_h - drawn_h) * 0.5,
+                )
+            };
+            let max_global_x = (avail_x1 - drawn_w).max(avail_x0);
+            let max_global_y = (avail_y1 - drawn_h).max(avail_y0);
+            let ox = (base_x + if req.offset_x_mm.is_finite() { req.offset_x_mm } else { 0.0 })
+                .clamp(avail_x0, max_global_x);
+            let oy = (base_y + if req.offset_y_mm.is_finite() { req.offset_y_mm } else { 0.0 })
+                .clamp(avail_y0, max_global_y);
+            (min_x, max_y, ox, oy, avail_x0, avail_y0, avail_x1, avail_y1)
+        };
 
     let mut final_x0 = f64::INFINITY;
     let mut final_y0 = f64::INFINITY;
@@ -547,15 +573,15 @@ fn prepare_sheet(req: &PrintSheetRequest, build_data_urls: bool) -> Result<Prepa
     let mut placed_images: Vec<PlacedPrintImage> = Vec::with_capacity(raw_images.len());
     let mut url_cache: HashMap<String, String> = HashMap::new();
     for im in raw_images {
-        let mut bx = off_x + (im.x - min_x) * fit_scale;
-        let mut by = off_y + (max_y - (im.y + im.height)) * fit_scale;
+        let mut bx = off_x + (im.x - ref_min_x) * fit_scale;
+        let mut by = off_y + (ref_max_y - (im.y + im.height)) * fit_scale;
         let bw = (im.width * fit_scale).max(0.5);
         let bh = (im.height * fit_scale).max(0.5);
         if let Some(&[raw_dx, raw_dy]) = req.shape_offsets.get(&im.id) {
             let dx = if raw_dx.is_finite() { raw_dx } else { 0.0 };
             let dy = if raw_dy.is_finite() { raw_dy } else { 0.0 };
-            bx = (bx + dx).clamp(avail_x0, (avail_x1 - bw).max(avail_x0));
-            by = (by + dy).clamp(avail_y0, (avail_y1 - bh).max(avail_y0));
+            bx = (bx + dx).clamp(clamp_x0, (clamp_x1 - bw).max(clamp_x0));
+            by = (by + dy).clamp(clamp_y0, (clamp_y1 - bh).max(clamp_y0));
         }
         final_x0 = final_x0.min(bx);
         final_y0 = final_y0.min(by);
@@ -603,8 +629,8 @@ fn prepare_sheet(req: &PrintSheetRequest, build_data_urls: bool) -> Result<Prepa
                 let mapped: Vec<[f64; 2]> = pts
                     .into_iter()
                     .map(|[x, y]| {
-                        let px = off_x + (x - min_x) * fit_scale;
-                        let py = off_y + (max_y - y) * fit_scale;
+                        let px = off_x + (x - ref_min_x) * fit_scale;
+                        let py = off_y + (ref_max_y - y) * fit_scale;
                         s_min_x = s_min_x.min(px);
                         s_min_y = s_min_y.min(py);
                         s_max_x = s_max_x.max(px);
@@ -619,8 +645,8 @@ fn prepare_sheet(req: &PrintSheetRequest, build_data_urls: bool) -> Result<Prepa
         if let Some(&[raw_dx, raw_dy]) = req.shape_offsets.get(&group.id) {
             let dx = if raw_dx.is_finite() { raw_dx } else { 0.0 };
             let dy = if raw_dy.is_finite() { raw_dy } else { 0.0 };
-            let clamped_dx = dx.clamp(avail_x0 - s_min_x, avail_x1 - s_max_x);
-            let clamped_dy = dy.clamp(avail_y0 - s_min_y, avail_y1 - s_max_y);
+            let clamped_dx = dx.clamp(clamp_x0 - s_min_x, clamp_x1 - s_max_x);
+            let clamped_dy = dy.clamp(clamp_y0 - s_min_y, clamp_y1 - s_max_y);
             if clamped_dx.abs() > 1e-6 || clamped_dy.abs() > 1e-6 {
                 for (pts, _) in &mut page_polys {
                     for pt in pts.iter_mut() {
@@ -681,10 +707,12 @@ fn prepare_sheet(req: &PrintSheetRequest, build_data_urls: bool) -> Result<Prepa
     let box_x0 = inset;
     let box_y0 = inset;
     let mut box_x1 = page_w - inset;
-    let mut box_y1 = page_h - inset;
+    let mut box_y1 = page_h - bottom_inset;
 
     if req.compact_marks {
-        let clear = thick + ART_GAP_MM + bleed;
+        // L-mark arms extend inward by `arm` (e.g. 15 mm) from `box_x1` and `box_y1`,
+        // so compact bounds must clear `arm + ART_GAP_MM + bleed` beyond artwork edges.
+        let clear = arm + ART_GAP_MM + bleed;
         let min_span = (arm * 3.0).max(40.0);
         box_x1 = (final_x1 + clear).max(box_x0 + min_span).min(box_x1);
         box_y1 = (final_y1 + clear).max(box_y0 + min_span).min(box_y1);
@@ -1255,6 +1283,7 @@ mod tests {
             page_width_mm: 210.0,
             page_height_mm: 297.0,
             mark_inset_mm: 12.0,
+            mark_bottom_inset_mm: None,
             mark_length_mm: 15.0,
             mark_thickness_mm: 0.6,
             compact_marks: compact,
@@ -1264,6 +1293,8 @@ mod tests {
             offset_x_mm: 0.0,
             offset_y_mm: 0.0,
             shape_offsets: HashMap::new(),
+            sheet_origin_x_mm: None,
+            sheet_origin_top_y_mm: None,
             hide_cut_lines_on_print: false,
             pixel_bleed_enabled: true,
             shapes: vec![CanvasShape::Rect {
@@ -1347,6 +1378,67 @@ mod tests {
         let [bx, by, bw, bh] = clamped.placed_shapes[0].bounds_mm;
         assert!(bx + bw <= sx + sw + 0.01);
         assert!(by + bh <= sy + sh + 0.01);
+    }
+
+    #[test]
+    fn preserve_mode_keeps_exact_canvas_coordinates() {
+        let mut req = sample_req(false, 0.0);
+        req.placement_mode = "preserve".into();
+        req.sheet_origin_x_mm = Some(0.0);
+        req.sheet_origin_top_y_mm = Some(297.0);
+        req.shapes = vec![CanvasShape::Rect {
+            id: "cell5".into(),
+            layer_id: "layer-cut".into(),
+            group_id: None,
+            cut_priority: 0,
+            power_scale: 100.0,
+            manual_tabs: Vec::new(),
+            x: 6.25,
+            y: 235.0,
+            width: 40.0,
+            height: 25.0,
+            rotation: 0.0,
+            corner_radius: 0.0,
+            corner_radii: None,
+        }];
+        let out = generate_print_cut_sheet(&req).expect("preserve");
+        assert!((out.fit_scale - 1.0).abs() < 1e-6);
+        let [bx, by, bw, bh] = out.placed_shapes[0].bounds_mm;
+        assert!((bx - 6.25).abs() < 0.01, "expected bx=6.25 got {bx}");
+        assert!((by - 37.0).abs() < 0.01, "expected by=37.0 got {by}");
+        assert!((bw - 40.0).abs() < 0.01);
+        assert!((bh - 25.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn bottom_inset_raises_lower_regmark_for_matless_a4() {
+        let mut req = sample_req(false, 0.0);
+        req.mark_inset_mm = 12.0;
+        req.mark_bottom_inset_mm = Some(35.0);
+        let out = generate_print_cut_sheet(&req).expect("bottom inset");
+        assert!((out.regmark_box_mm[1] - 12.0).abs() < 0.01);
+        assert!((out.regmark_box_mm[3] - 250.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn compact_marks_clear_bottom_and_right_mark_arms_from_artwork() {
+        let mut req = sample_req(true, 0.5);
+        req.placement_mode = "top_left".into();
+        let out = generate_print_cut_sheet(&req).expect("compact marks");
+        let box_x1 = out.regmark_box_mm[0] + out.regmark_box_mm[2];
+        let box_y1 = out.regmark_box_mm[1] + out.regmark_box_mm[3];
+        let art_x1 = out.art_bounds_mm[2];
+        let art_y1 = out.art_bounds_mm[3];
+        let arm = req.mark_length_mm;
+        assert!(
+            box_x1 - arm >= art_x1 + ART_GAP_MM + req.bleed_mm - 0.01,
+            "right mark arm overlaps artwork: box_x1={box_x1}, arm={arm}, art_x1={art_x1}"
+        );
+        assert!(
+            box_y1 - arm >= art_y1 + ART_GAP_MM + req.bleed_mm - 0.01,
+            "bottom mark arm overlaps artwork: box_y1={box_y1}, arm={arm}, art_y1={art_y1}"
+        );
+        assert!(out.zone_warnings.is_empty());
     }
 
     #[test]
