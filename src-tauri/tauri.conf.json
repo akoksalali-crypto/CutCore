@@ -1,0 +1,38 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "CutCore Studio",
+  "version": "0.1.0",
+  "identifier": "com.cutcore.studio",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1430",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "CutCore Studio",
+        "width": 1440,
+        "height": 880,
+        "minWidth": 1024,
+        "minHeight": 680,
+        "resizable": true,
+        "backgroundColor": "#f8fafc"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' data: blob: asset: https://asset.localhost http://asset.localhost; style-src 'self' 'unsafe-inline'; script-src 'self'; worker-src 'self' blob:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost http://tauri.localhost https://tauri.localhost; font-src 'self' data:; media-src 'self' blob: mediastream:;",
+      "devCsp": "default-src 'self' http://localhost:1430 http://127.0.0.1:1430; img-src 'self' data: blob: asset: https://asset.localhost http://asset.localhost http://localhost:1430; style-src 'self' 'unsafe-inline' http://localhost:1430; script-src 'self' 'unsafe-inline' 'unsafe-eval' http://localhost:1430 http://127.0.0.1:1430; worker-src 'self' blob:; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost ws://localhost:1430 http://localhost:1430 ws://127.0.0.1:1430 http://127.0.0.1:1430; font-src 'self' data: http://localhost:1430; media-src 'self' blob: mediastream:;"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/icon.ico"
+    ]
+  }
+}

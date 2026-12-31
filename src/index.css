@@ -1,0 +1,142 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --lc-bg: #121417;
+  --lc-panel: #1e2228;
+  --lc-panel-alt: #181b20;
+  --lc-surface: #252a33;
+  --lc-border: #303641;
+  --lc-text: #e5e7eb;
+  --lc-muted: #94a3b8;
+  --lc-accent: #3b82f6;
+  --lc-danger: #ef4444;
+  --lc-canvas-bg: #171a20;
+  --lc-grid-minor: #222730;
+  --lc-grid-major: #333a46;
+  --lc-ui-font: 13px;
+  --lc-tool-btn: 32px;
+  --lc-tool-icon: 16px;
+  --lc-tool-bar-w: 46px;
+  --lc-tool-bar-h: 40px;
+  --lc-cad-btn: 28px;
+  --lc-cad-icon: 14px;
+  --lc-bar-h: 36px;
+  --lc-layer-btn: 24px;
+  --lc-cursor-crosshair: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cpath d='M12 2v7M12 15v7M2 12h7M15 12h7' stroke='%23ffffff' stroke-width='3.5' stroke-linecap='square'/%3E%3Cpath d='M12 2v7M12 15v7M2 12h7M15 12h7' stroke='%230f172a' stroke-width='1.5' stroke-linecap='square'/%3E%3Ccircle cx='12' cy='12' r='1.3' fill='%230f172a' stroke='%23ffffff' stroke-width='0.9'/%3E%3C/svg%3E") 12 12, crosshair;
+}
+
+html[data-density="compact"] {
+  --lc-ui-font: 12px;
+}
+
+html[data-density="compact"] button,
+html[data-density="compact"] input,
+html[data-density="compact"] select {
+  font-size: 11px;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: var(--lc-bg);
+    color: var(--lc-text);
+    font-size: var(--lc-ui-font);
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--lc-border) var(--lc-panel-alt);
+  }
+
+  *::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: var(--lc-panel-alt);
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background-color: var(--lc-border);
+    border-radius: 3px;
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background-color: var(--lc-muted);
+  }
+}
+
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  opacity: 0.6;
+}
+
+.lc-tool-btn {
+  min-width: var(--lc-tool-btn);
+  min-height: var(--lc-tool-btn);
+}
+
+.lc-tool-btn svg {
+  width: var(--lc-tool-icon);
+  height: var(--lc-tool-icon);
+  flex-shrink: 0;
+}
+
+.lc-cad-btn {
+  min-width: var(--lc-cad-btn);
+  min-height: var(--lc-cad-btn);
+}
+
+.lc-cad-btn svg {
+  width: var(--lc-cad-icon);
+  height: var(--lc-cad-icon);
+  flex-shrink: 0;
+}
+
+.lc-layer-btn {
+  height: var(--lc-layer-btn);
+  min-width: calc(var(--lc-layer-btn) + 4px);
+}
+
+/* Yüksek kontrastlı koyu amber metin geçersiz kılmaları (Koyu & Açık tema uyumlu) */
+:root .text-amber-100,
+:root .text-amber-200,
+:root .text-amber-300,
+:root .text-amber-400,
+:root .text-amber-500,
+html[data-theme="dark"] .text-amber-100,
+html[data-theme="dark"] .text-amber-200,
+html[data-theme="dark"] .text-amber-300,
+html[data-theme="dark"] .text-amber-400,
+html[data-theme="dark"] .text-amber-500 {
+  color: #d97706 !important;
+}
+
+html[data-theme="light"] .text-amber-100,
+html[data-theme="light"] .text-amber-200,
+html[data-theme="light"] .text-amber-300,
+html[data-theme="light"] .text-amber-400,
+html[data-theme="light"] .text-amber-500 {
+  color: #92400e !important;
+}
+
+html[data-theme="light"] .hover\:text-amber-200:hover,
+html[data-theme="light"] .hover\:text-amber-300:hover,
+html[data-theme="light"] .hover\:text-amber-400:hover,
+html[data-theme="light"] .hover\:text-amber-500:hover {
+  color: #78350f !important;
+}
+
+/* Yüksek kontrastlı çift konturlu + imleci (Açık ve Koyu temada net görünür) */
+.cursor-crosshair {
+  cursor: var(--lc-cursor-crosshair);
+}
