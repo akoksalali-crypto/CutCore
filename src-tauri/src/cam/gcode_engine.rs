@@ -219,6 +219,8 @@ pub struct LayerConfig {
     pub vinyl_tool_holder: u8,
     #[serde(default = "default_vinyl_tool_kind")]
     pub vinyl_tool_kind: String,
+    #[serde(default = "default_vinyl_cut_action")]
+    pub vinyl_cut_action: String,
     #[serde(default = "default_neg_one_i8")]
     pub vinyl_autoblade_depth: i8,
     #[serde(default)]
@@ -317,6 +319,9 @@ fn default_neg_one_i8() -> i8 {
 }
 fn default_vinyl_tool_kind() -> String {
     "autoblade".to_string()
+}
+fn default_vinyl_cut_action() -> String {
+    "cut".to_string()
 }
 fn default_cnc_op() -> String {
     "profile_outside".to_string()
@@ -553,6 +558,7 @@ impl Default for LayerConfig {
             pen_swap_pause: false,
             vinyl_tool_holder: 1,
             vinyl_tool_kind: default_vinyl_tool_kind(),
+            vinyl_cut_action: default_vinyl_cut_action(),
             vinyl_autoblade_depth: -1,
             vinyl_force: 0,
             vinyl_speed: 0,

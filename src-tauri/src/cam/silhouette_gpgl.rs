@@ -109,6 +109,8 @@ pub struct SilhouetteOperationPlan {
     pub layer_name: String,
     pub tool_holder: u8,
     pub tool_kind: String,
+    #[serde(default)]
+    pub cut_action: String,
     pub autoblade_depth: i8,
     pub force: u16,
     pub speed: u16,
@@ -168,6 +170,122 @@ fn mat_tg_code(mat_id: &str) -> &'static str {
 
 fn is_non_blade_tool(tool_kind: &str) -> bool {
     matches!(tool_kind, "pen" | "heat-pen" | "emboss")
+}
+
+fn split_polyline_for_pop_out(
+    pts: &[[f64; 2]],
+    closed: bool,
+    cut_mm: f64,
+    skip_mm: f64,
+) -> Vec<Vec<[f64; 2]>> {
+    let cut_mm = cut_mm.clamp(1.0, 200.0);
+    let skip_mm = skip_mm.clamp(0.2, 20.0);
+    let mut src: Vec<[f64; 2]> = pts.to_vec();
+    if closed && pts.len() >= 2 {
+        let first = pts[0];
+        let last = *pts.last().unwrap();
+        if (last[0] - first[0]).hypot(last[1] - first[1]) > 1e-4 {
+            src.push(first);
+        }
+    }
+    if src.len() < 2 {
+        return Vec::new();
+    }
+
+    let mut out: Vec<Vec<[f64; 2]>> = Vec::new();
+    let mut cutting = true;
+    let mut remaining = cut_mm;
+    let mut current: Vec<[f64; 2]> = vec![src[0]];
+
+    for win in src.windows(2) {
+        let mut p0 = win[0];
+        let p1 = win[1];
+        let mut dx = p1[0] - p0[0];
+        let mut dy = p1[1] - p0[1];
+        let mut seg_len = dx.hypot(dy);
+        while seg_len > 1e-6 {
+            if seg_len < remaining {
+                remaining -= seg_len;
+                if cutting {
+                    current.push(p1);
+                }
+                break;
+            } else {
+                let t = (remaining / seg_len).min(1.0);
+                let mid = [p0[0] + dx * t, p0[1] + dy * t];
+                if cutting {
+                    current.push(mid);
+                    if current.len() >= 2 {
+                        out.push(std::mem::take(&mut current));
+                    } else {
+                        current.clear();
+                    }
+                    cutting = false;
+                    remaining = skip_mm;
+                } else {
+                    cutting = true;
+                    remaining = cut_mm;
+                    current.push(mid);
+                }
+                p0 = mid;
+                dx = p1[0] - p0[0];
+                dy = p1[1] - p0[1];
+                seg_len = dx.hypot(dy);
+            }
+        }
+    }
+
+    if cutting && current.len() >= 2 {
+        out.push(current);
+    }
+    if out.is_empty() && src.len() >= 2 {
+        return vec![src];
+    }
+    out
+}
+
+fn sample_polyline_for_stipple(
+    pts: &[[f64; 2]],
+    closed: bool,
+    spacing_mm: f64,
+) -> Vec<Vec<[f64; 2]>> {
+    let spacing_mm = spacing_mm.clamp(0.5, 25.0);
+    let mut src: Vec<[f64; 2]> = pts.to_vec();
+    if closed && pts.len() >= 2 {
+        let first = pts[0];
+        let last = *pts.last().unwrap();
+        if (last[0] - first[0]).hypot(last[1] - first[1]) > 1e-4 {
+            src.push(first);
+        }
+    }
+    if src.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out: Vec<Vec<[f64; 2]>> = Vec::new();
+    out.push(vec![src[0], [src[0][0] + 0.1, src[0][1]]]);
+    let mut dist_to_next = spacing_mm;
+
+    for win in src.windows(2) {
+        let mut p0 = win[0];
+        let p1 = win[1];
+        let mut dx = p1[0] - p0[0];
+        let mut dy = p1[1] - p0[1];
+        let mut seg_len = dx.hypot(dy);
+        while seg_len > 1e-6 && seg_len + 1e-6 >= dist_to_next {
+            let t = (dist_to_next / seg_len).min(1.0);
+            let p = [p0[0] + dx * t, p0[1] + dy * t];
+            out.push(vec![p, [p[0] + 0.1, p[1]]]);
+            p0 = p;
+            dx = p1[0] - p0[0];
+            dy = p1[1] - p0[1];
+            seg_len = dx.hypot(dy);
+            dist_to_next = spacing_mm;
+        }
+        dist_to_next = (dist_to_next - seg_len).max(0.0);
+    }
+
+    out
 }
 
 fn push_cmd(cmds: &mut Vec<String>, raw: &mut Vec<u8>, cmd: String) {
@@ -640,7 +758,15 @@ pub fn build_silhouette_job(req: &SilhouetteJobRequest) -> Result<SilhouetteBuil
         let force = force_raw.clamp(profile.force_min.max(1), profile.force_max.max(1));
         let speed = speed_raw.clamp(1, profile.speed_steps_max.max(1));
         let passes = layer.passes.clamp(1, 10);
-        let non_blade = is_non_blade_tool(&tool_kind);
+        let cut_action = match layer.vinyl_cut_action.trim().to_ascii_lowercase().as_str() {
+            "pop_out" | "pop-out" | "popout" => "pop_out",
+            "score" => "score",
+            "sketch" => "sketch",
+            "stipple" => "stipple",
+            _ => "cut",
+        };
+        let non_blade = is_non_blade_tool(&tool_kind) || cut_action == "sketch";
+        let disable_overcut = non_blade || matches!(cut_action, "pop_out" | "score" | "stipple");
         let fc_mode = if non_blade { 0 } else { 18 };
         let depth = layer.vinyl_autoblade_depth;
 
@@ -658,7 +784,7 @@ pub fn build_silhouette_job(req: &SilhouetteJobRequest) -> Result<SilhouetteBuil
         push_cmd(&mut cmds, &mut raw, "TJ3".to_string());
         push_cmd(&mut cmds, &mut raw, format!("FC{fc_mode},1,{holder}"));
 
-        if holder == 1 && tool_kind == "autoblade" && depth >= 0 {
+        if holder == 1 && tool_kind == "autoblade" && depth >= 0 && cut_action != "sketch" {
             let clamped_depth = depth.clamp(0, 10);
             push_cmd(&mut cmds, &mut raw, format!("TF{clamped_depth},1"));
         }
@@ -666,16 +792,49 @@ pub fn build_silhouette_job(req: &SilhouetteJobRequest) -> Result<SilhouetteBuil
             push_cmd(&mut cmds, &mut raw, "FY0".to_string());
         }
 
-        let mut layer_cut_len = 0.0_f64;
+        let mut expanded_paths: Vec<Vec<[f64; 2]>> = Vec::new();
         for (pts, closed) in &ordered {
-            let mut work = if *closed {
-                apply_closed_overcut(pts, if non_blade { 0.0 } else { closed_overcut })
-            } else {
-                pts.clone()
-            };
-            if !non_blade && line_overcut > 1e-4 {
-                work = apply_line_corner_overcut(&work, line_overcut);
+            match cut_action {
+                "pop_out" => {
+                    let cut_mm = if layer.perforation_cut_mm > 0.0 {
+                        layer.perforation_cut_mm
+                    } else {
+                        6.0
+                    };
+                    let skip_mm = if layer.perforation_skip_mm > 0.0 {
+                        layer.perforation_skip_mm
+                    } else {
+                        0.8
+                    };
+                    expanded_paths.extend(split_polyline_for_pop_out(pts, *closed, cut_mm, skip_mm));
+                }
+                "stipple" => {
+                    let spacing_mm = if layer.perforation_cut_mm > 0.0 {
+                        layer.perforation_cut_mm
+                    } else {
+                        2.0
+                    };
+                    expanded_paths.extend(sample_polyline_for_stipple(pts, *closed, spacing_mm));
+                }
+                _ => {
+                    let mut work = if *closed {
+                        apply_closed_overcut(pts, if disable_overcut { 0.0 } else { closed_overcut })
+                    } else {
+                        pts.clone()
+                    };
+                    if !disable_overcut && line_overcut > 1e-4 {
+                        work = apply_line_corner_overcut(&work, line_overcut);
+                    }
+                    if work.len() >= 2 {
+                        expanded_paths.push(work);
+                    }
+                }
             }
+        }
+
+        let mut layer_cut_len = 0.0_f64;
+        for raw_work in &expanded_paths {
+            let mut work = raw_work.clone();
             if req.mirror_horizontal {
                 for p in &mut work {
                     p[0] = req.media_width_mm - p[0];
@@ -769,18 +928,19 @@ pub fn build_silhouette_job(req: &SilhouetteJobRequest) -> Result<SilhouetteBuil
             }
         }
 
-        total_paths += ordered.len();
+        total_paths += expanded_paths.len();
         total_cut_len += layer_cut_len;
         operations.push(SilhouetteOperationPlan {
             layer_id: layer.id.clone(),
             layer_name: layer.name.clone(),
             tool_holder: holder,
             tool_kind,
+            cut_action: cut_action.to_string(),
             autoblade_depth: depth,
             force,
             speed,
             passes,
-            path_count: ordered.len(),
+            path_count: expanded_paths.len(),
             cut_length_mm: (layer_cut_len * 100.0).round() / 100.0,
         });
     }
@@ -1268,5 +1428,154 @@ mod tests {
             res.command_count
         );
         assert!(res.preview_segments.len() >= 16);
+    }
+
+    #[test]
+    fn pop_out_splits_polyline_into_bridged_segments() {
+        let layer = LayerConfig {
+            id: "layer-pop".into(),
+            vinyl_cut_action: "pop_out".into(),
+            perforation_cut_mm: 6.0,
+            perforation_skip_mm: 2.0,
+            ..Default::default()
+        };
+        let req = SilhouetteJobRequest {
+            model_id: "silhouette-cameo-5-alpha".into(),
+            mat_id: "none".into(),
+            media_width_mm: 210.0,
+            media_height_mm: 297.0,
+            default_force: 10,
+            default_speed: 5,
+            cut_order: "none".into(),
+            interior_first: false,
+            mirror_horizontal: false,
+            weld_on_cut: false,
+            closed_overcut_mm: 1.0,
+            line_overcut_mm: 1.0,
+            track_enhancing: false,
+            regmarks: None,
+            print_cal: None,
+            shapes: vec![CanvasShape::Vector {
+                id: "line40".into(),
+                layer_id: "layer-pop".into(),
+                group_id: None,
+                cut_priority: 0,
+                power_scale: 100.0,
+                manual_tabs: Vec::new(),
+                x: 10.0,
+                y: 10.0,
+                width: 40.0,
+                height: 0.0,
+                orig_width: 40.0,
+                orig_height: 0.0,
+                rotation: 0.0,
+                paths: vec![VectorSubpath {
+                    points: vec![[0.0, 0.0], [40.0, 0.0]],
+                    closed: false,
+                    custom_start: false,
+                }],
+                fill_style: None,
+            }],
+            layers: vec![layer],
+        };
+        let res = build_silhouette_job(&req).expect("pop_out build");
+        assert_eq!(res.path_count, 5);
+        assert_eq!(res.operations[0].cut_action, "pop_out");
+        assert!(
+            res.total_cut_length_mm < 35.0,
+            "expected bridged cut length < 35.0 mm, got {}",
+            res.total_cut_length_mm
+        );
+        let travel_count = res.preview_segments.iter().filter(|s| s.is_travel).count();
+        assert!(travel_count >= 5, "expected travel jumps between bridges, got {travel_count}");
+    }
+
+    #[test]
+    fn stipple_emits_dot_segments() {
+        let layer = LayerConfig {
+            id: "layer-stip".into(),
+            vinyl_cut_action: "stipple".into(),
+            perforation_cut_mm: 5.0,
+            ..Default::default()
+        };
+        let req = SilhouetteJobRequest {
+            model_id: "silhouette-cameo-5-alpha".into(),
+            mat_id: "none".into(),
+            media_width_mm: 210.0,
+            media_height_mm: 297.0,
+            default_force: 10,
+            default_speed: 5,
+            cut_order: "none".into(),
+            interior_first: false,
+            mirror_horizontal: false,
+            weld_on_cut: false,
+            closed_overcut_mm: 0.0,
+            line_overcut_mm: 0.0,
+            track_enhancing: false,
+            regmarks: None,
+            print_cal: None,
+            shapes: vec![CanvasShape::Vector {
+                id: "line20".into(),
+                layer_id: "layer-stip".into(),
+                group_id: None,
+                cut_priority: 0,
+                power_scale: 100.0,
+                manual_tabs: Vec::new(),
+                x: 10.0,
+                y: 10.0,
+                width: 20.0,
+                height: 0.0,
+                orig_width: 20.0,
+                orig_height: 0.0,
+                rotation: 0.0,
+                paths: vec![VectorSubpath {
+                    points: vec![[0.0, 0.0], [20.0, 0.0]],
+                    closed: false,
+                    custom_start: false,
+                }],
+                fill_style: None,
+            }],
+            layers: vec![layer],
+        };
+        let res = build_silhouette_job(&req).expect("stipple build");
+        assert_eq!(res.path_count, 5);
+        assert_eq!(res.operations[0].cut_action, "stipple");
+    }
+
+    #[test]
+    fn sketch_action_forces_fc0_and_skips_autoblade_tf() {
+        let layer = LayerConfig {
+            id: "layer-sketch".into(),
+            vinyl_tool_holder: 1,
+            vinyl_tool_kind: "autoblade".into(),
+            vinyl_cut_action: "sketch".into(),
+            vinyl_autoblade_depth: 3,
+            vinyl_force: 10,
+            vinyl_speed: 5,
+            ..Default::default()
+        };
+        let req = SilhouetteJobRequest {
+            model_id: "silhouette-cameo-5-alpha".into(),
+            mat_id: "12x12".into(),
+            media_width_mm: 210.0,
+            media_height_mm: 297.0,
+            default_force: 10,
+            default_speed: 5,
+            cut_order: "none".into(),
+            interior_first: false,
+            mirror_horizontal: false,
+            weld_on_cut: false,
+            closed_overcut_mm: 0.0,
+            line_overcut_mm: 0.0,
+            track_enhancing: false,
+            regmarks: None,
+            print_cal: None,
+            shapes: vec![rect_shape("s1", "layer-sketch", 20.0, 20.0, 20.0, 20.0)],
+            layers: vec![layer],
+        };
+        let res = build_silhouette_job(&req).expect("sketch build");
+        assert!(res.preview_commands.iter().any(|c| c == "FC0,1,1"));
+        assert!(!res.preview_commands.iter().any(|c| c.starts_with("TF")));
+        assert_eq!(res.operations[0].cut_action, "sketch");
     }
 }

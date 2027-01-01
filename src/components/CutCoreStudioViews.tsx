@@ -108,7 +108,7 @@ import {
   pushVinylHistory,
   type VinylHistoryState,
 } from "../utils/vinylHistory";
-import type { CanvasShape, ImageShape, LayerConfig, NestPartInput, SilhouetteToolKind, VectorShape, VectorSubpath } from "../types";
+import type { CanvasShape, ImageShape, LayerConfig, NestPartInput, SilhouetteCutAction, SilhouetteToolKind, VectorShape, VectorSubpath } from "../types";
 
 type SendColumnId = "device_send" | "preview" | "layers";
 type SendPanelId = "device" | "media" | "actions" | "layers";
@@ -176,6 +176,14 @@ const SIL_TOOL_OPTIONS: Array<{ id: SilhouetteToolKind; label: string }> = [
   { id: "pen", label: "Çizim Kalemi" },
   { id: "heat-pen", label: "Isı / Folyo Kalemi" },
   { id: "emboss", label: "Kabartma Ucu" },
+];
+
+const SIL_CUT_ACTION_OPTIONS: Array<{ id: SilhouetteCutAction; label: string; short: string }> = [
+  { id: "cut", label: "Kes (Tam Kesim)", short: "Kes" },
+  { id: "pop_out", label: "Aniden Beliren Kesim (Pop-Out)", short: "Pop-Out" },
+  { id: "score", label: "Çiz (Score / Kırım)", short: "Çiz" },
+  { id: "sketch", label: "Taslak (Sketch / Kalem)", short: "Taslak" },
+  { id: "stipple", label: "Nokta (Stipple)", short: "Nokta" },
 ];
 
 function isNonBladeSilhouetteTool(kind: string): boolean {
@@ -1270,8 +1278,6 @@ export function CutCoreStudioViews() {
     }
     return count;
   }, [printPreview]);
-
-  if (!vinylProductionModalOpen) return null;
 
   const currentTileReq = () => ({
     paths: targetVectorPaths,
@@ -2967,6 +2973,8 @@ export function CutCoreStudioViews() {
 
   const activeTile = tileResult?.sheets[selectedTileIdx] ?? null;
 
+  if (!vinylProductionModalOpen) return null;
+
   return (
     <div className="flex-1 min-h-0 w-full bg-bg flex flex-col overflow-hidden">
       <div className="bg-panel w-full h-full flex flex-col overflow-hidden">
@@ -4277,26 +4285,53 @@ export function CutCoreStudioViews() {
                         preserveAspectRatio="xMidYMid meet"
                       >
                         <defs>
-                          <pattern id="lc-crosshatch" width="4" height="4" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
-                            <line x1="0" y1="0" x2="0" y2="4" stroke="#ef4444" strokeOpacity="0.28" strokeWidth="1.2" />
+                          <pattern id="lc-crosshatch" width="3.5" height="3.5" patternUnits="userSpaceOnUse">
+                            <path
+                              d="M 0 3.5 L 3.5 0 M 0 0 L 3.5 3.5"
+                              stroke="rgba(100, 116, 139, 0.36)"
+                              strokeWidth="0.35"
+                              fill="none"
+                            />
                           </pattern>
                         </defs>
-                        {/* Optik Sensör Taralı Yasak Bölgeler */}
+                        {/* Optik Sensör Taralı Yasak Bölgeler & Üst/Alt Boşluk Şeritleri (Tasarım tuvaliyle birebir) */}
                         <g pointerEvents="none">
                           {printPreview.forbiddenZonesMm.map(([zx, zy, zw, zh], zi) => (
-                            <rect key={`kz-${zi}`} x={zx} y={zy} width={zw} height={zh} fill="url(#lc-crosshatch)" stroke="#ef4444" strokeOpacity={0.25} strokeWidth={0.3} />
+                            <rect key={`kz-${zi}`} x={zx} y={zy} width={zw} height={zh} fill="url(#lc-crosshatch)" />
                           ))}
+                          {printPreview.regmarkBoxMm[1] > 0.1 && (
+                            <rect
+                              x={0}
+                              y={0}
+                              width={printPreview.pageWidthMm}
+                              height={printPreview.regmarkBoxMm[1]}
+                              fill="url(#lc-crosshatch)"
+                              opacity={0.45}
+                            />
+                          )}
+                          {printPreview.pageHeightMm - (printPreview.regmarkBoxMm[1] + printPreview.regmarkBoxMm[3]) > 0.1 && (
+                            <rect
+                              x={0}
+                              y={printPreview.regmarkBoxMm[1] + printPreview.regmarkBoxMm[3]}
+                              width={printPreview.pageWidthMm}
+                              height={
+                                printPreview.pageHeightMm -
+                                (printPreview.regmarkBoxMm[1] + printPreview.regmarkBoxMm[3])
+                              }
+                              fill="url(#lc-crosshatch)"
+                              opacity={0.45}
+                            />
+                          )}
                         </g>
+                        {/* Kırmızı Güvenli Baskı / Kesim Çerçevesi (Tasarım tuvaliyle birebir) */}
                         <rect
-                          x={printPreview.safeAreaMm[0]}
-                          y={printPreview.safeAreaMm[1]}
-                          width={printPreview.safeAreaMm[2]}
-                          height={printPreview.safeAreaMm[3]}
+                          x={printPreview.regmarkBoxMm[0]}
+                          y={printPreview.regmarkBoxMm[1]}
+                          width={printPreview.regmarkBoxMm[2]}
+                          height={printPreview.regmarkBoxMm[3]}
                           fill="none"
-                          stroke="#10b981"
-                          strokeOpacity={0.5}
-                          strokeWidth={0.8}
-                          strokeDasharray="3 2"
+                          stroke="rgba(239, 68, 68, 0.72)"
+                          strokeWidth={1}
                           vectorEffect="non-scaling-stroke"
                           pointerEvents="none"
                         />
@@ -4543,7 +4578,7 @@ export function CutCoreStudioViews() {
                             </>
                           );
                         })()}
-                        <g fill="#000000" pointerEvents="none">
+                        <g fill="#111827" pointerEvents="none">
                           {printPreview.marks.map(([mx, my, mw, mh], mi) => (
                             <rect key={mi} x={mx} y={my} width={mw} height={mh} />
                           ))}
@@ -4927,14 +4962,33 @@ export function CutCoreStudioViews() {
               <div className="space-y-2 text-xs">
                 <select
                   value={silEndpoint}
-                  onChange={(e) => setSilEndpoint(e.target.value)}
+                  onChange={(e) => {
+                    const nextEndpoint = e.target.value;
+                    setSilEndpoint(nextEndpoint);
+                    const chosen = cutters.find((c) => c.endpoint === nextEndpoint);
+                    if (chosen?.matchedModelId) {
+                      setSilModelId(chosen.matchedModelId);
+                    }
+                  }}
                   className="w-full h-7 rounded bg-bg border border-border px-2 text-text font-mono text-[11px]"
                 >
-                  {cutters.map((c) => (
-                    <option key={c.id} value={c.endpoint}>
-                      {c.name} [{c.transportKind.toUpperCase()}]
-                    </option>
-                  ))}
+                  {cutters.map((c) => {
+                    const badge =
+                      c.transportKind === "ble"
+                        ? "Bluetooth BLE"
+                        : c.transportKind === "usbprint"
+                          ? "USB"
+                          : c.transportKind === "serial"
+                            ? "Seri"
+                            : c.transportKind === "mock"
+                              ? "Simülatör"
+                              : String(c.transportKind).toUpperCase();
+                    return (
+                      <option key={c.id} value={c.endpoint}>
+                        {c.name} [{badge}]
+                      </option>
+                    );
+                  })}
                 </select>
                 <button
                   type="button"
@@ -5588,8 +5642,11 @@ export function CutCoreStudioViews() {
                   const holder = layer.vinylToolHolder ?? 1;
                   const toolKind: SilhouetteToolKind =
                     layer.vinylToolKind ?? (holder === 2 ? "pen" : "autoblade");
-                  const nonBlade = isNonBladeSilhouetteTool(toolKind);
-                  const autoDepthActive = holder === 1 && toolKind === "autoblade";
+                  const cutAction: SilhouetteCutAction = layer.vinylCutAction ?? "cut";
+                  const cutActionMeta =
+                    SIL_CUT_ACTION_OPTIONS.find((a) => a.id === cutAction) ?? SIL_CUT_ACTION_OPTIONS[0];
+                  const nonBlade = isNonBladeSilhouetteTool(toolKind) || cutAction === "sketch";
+                  const autoDepthActive = holder === 1 && toolKind === "autoblade" && cutAction !== "sketch";
                   const depthVal = Math.max(0, Math.min(10, layer.vinylAutobladeDepth ?? 3));
                   const forceVal = Math.max(1, Math.min(40, layer.vinylForce ?? silForce));
                   const speedVal = Math.max(1, Math.min(30, layer.vinylSpeed ?? silSpeed));
@@ -5734,6 +5791,11 @@ export function CutCoreStudioViews() {
                           Yuva {holder} · {getSilToolLabel(toolKind)}
                           {autoDepthActive ? ` D${depthVal}` : ""} · F{forceVal} · S{speedVal} · {passesVal}×
                         </span>
+                        {cutAction !== "cut" && (
+                          <span className="px-1.5 py-0.5 rounded-full bg-indigo-500/15 border border-indigo-500/40 text-[9.5px] text-indigo-700 font-semibold">
+                            {cutActionMeta.short}
+                          </span>
+                        )}
                         {dryOp && (
                           <span className="px-1.5 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/40 font-mono text-[9.5px] text-emerald-700 font-medium">
                             {dryOp.pathCount} yol
@@ -5846,6 +5908,143 @@ export function CutCoreStudioViews() {
                             >
                               Sadece Önizle
                             </button>
+                          </div>
+
+                          {/* Eylem (Kesim Şekli) */}
+                          <div className="space-y-1.5 pt-0.5">
+                            <label className="space-y-1 block">
+                              <span className="text-[10.5px] font-medium text-muted block">
+                                Eylem (Kesim Şekli)
+                              </span>
+                              <select
+                                value={cutAction}
+                                onChange={(e) => {
+                                  const next = e.target.value as SilhouetteCutAction;
+                                  if (next === "pop_out") {
+                                    updateLayer(layer.id, {
+                                      vinylCutAction: "pop_out",
+                                      perforationCutMm:
+                                        (layer.perforationCutMm ?? 0) > 0 ? layer.perforationCutMm : 6,
+                                      perforationSkipMm:
+                                        (layer.perforationSkipMm ?? 0) > 0 ? layer.perforationSkipMm : 0.8,
+                                    });
+                                  } else if (next === "stipple") {
+                                    const cur = layer.perforationCutMm ?? 0;
+                                    updateLayer(layer.id, {
+                                      vinylCutAction: "stipple",
+                                      perforationCutMm: cur > 0 && cur <= 20 ? cur : 2,
+                                    });
+                                  } else if (next === "sketch") {
+                                    const isBlade =
+                                      toolKind === "autoblade" ||
+                                      toolKind === "ratchet" ||
+                                      toolKind === "kraft" ||
+                                      toolKind === "rotary";
+                                    updateLayer(layer.id, {
+                                      vinylCutAction: "sketch",
+                                      ...(isBlade ? { vinylToolKind: "pen" as SilhouetteToolKind } : {}),
+                                    });
+                                  } else if (next === "score") {
+                                    updateLayer(layer.id, {
+                                      vinylCutAction: "score",
+                                    });
+                                  } else {
+                                    updateLayer(layer.id, {
+                                      vinylCutAction: "cut",
+                                      ...(toolKind === "pen"
+                                        ? { vinylToolKind: "autoblade" as SilhouetteToolKind }
+                                        : {}),
+                                    });
+                                  }
+                                }}
+                                className="w-full h-7 rounded-md bg-panel border border-border px-2 text-[11px] text-text"
+                              >
+                                {SIL_CUT_ACTION_OPTIONS.map((opt) => (
+                                  <option key={opt.id} value={opt.id}>
+                                    {opt.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+
+                            {cutAction === "pop_out" && (
+                              <div className="space-y-1 rounded-md border border-indigo-500/25 bg-indigo-500/5 p-1.5">
+                                <div className="grid grid-cols-2 gap-1.5">
+                                  <label className="space-y-0.5">
+                                    <span className="text-[10px] text-muted block">Kesim Parçası (mm)</span>
+                                    <NumericInput
+                                      min={1}
+                                      max={100}
+                                      step={0.5}
+                                      value={(layer.perforationCutMm ?? 0) > 0 ? layer.perforationCutMm! : 6}
+                                      onChange={(v) => {
+                                        updateLayer(layer.id, {
+                                          perforationCutMm: Math.max(1, Math.min(100, v)),
+                                        });
+                                      }}
+                                      className="w-full h-6 rounded bg-panel border border-border px-1.5 font-mono text-[10.5px] text-text"
+                                    />
+                                  </label>
+                                  <label className="space-y-0.5">
+                                    <span className="text-[10px] text-muted block">Tutma Köprüsü (mm)</span>
+                                    <NumericInput
+                                      min={0.2}
+                                      max={10}
+                                      step={0.1}
+                                      value={(layer.perforationSkipMm ?? 0) > 0 ? layer.perforationSkipMm! : 0.8}
+                                      onChange={(v) => {
+                                        updateLayer(layer.id, {
+                                          perforationSkipMm: Math.max(0.2, Math.min(10, v)),
+                                        });
+                                      }}
+                                      className="w-full h-6 rounded bg-panel border border-border px-1.5 font-mono text-[10.5px] text-text"
+                                    />
+                                  </label>
+                                </div>
+                                <p className="text-[9.5px] text-muted leading-snug">
+                                  Matsız kesimde parçayı sayfada tutar; kesim sonrası elle kolayca çıkarılır.
+                                </p>
+                              </div>
+                            )}
+
+                            {cutAction === "stipple" && (
+                              <div className="space-y-1 rounded-md border border-indigo-500/25 bg-indigo-500/5 p-1.5">
+                                <label className="space-y-0.5 block">
+                                  <span className="text-[10px] text-muted block">Nokta Aralığı (mm)</span>
+                                  <NumericInput
+                                    min={0.5}
+                                    max={20}
+                                    step={0.5}
+                                    value={
+                                      (layer.perforationCutMm ?? 0) > 0 && (layer.perforationCutMm ?? 0) <= 20
+                                        ? layer.perforationCutMm!
+                                        : 2
+                                    }
+                                    onChange={(v) => {
+                                      updateLayer(layer.id, {
+                                        perforationCutMm: Math.max(0.5, Math.min(20, v)),
+                                      });
+                                    }}
+                                    className="w-full h-6 rounded bg-panel border border-border px-1.5 font-mono text-[10.5px] text-text"
+                                  />
+                                </label>
+                                <p className="text-[9.5px] text-muted leading-snug">
+                                  Kontur boyunca düzenli mikro noktalar oluşturur (overcut kapalı).
+                                </p>
+                              </div>
+                            )}
+
+                            {cutAction === "score" && (
+                              <p className="text-[9.5px] text-muted bg-surface/60 border border-border/60 rounded px-2 py-1 leading-snug">
+                                Kırım/katlama çizgisi için overcut otomatik devre dışıdır; düşük basınç önerilir.
+                              </p>
+                            )}
+
+                            {cutAction === "sketch" && (
+                              <p className="text-[9.5px] text-muted bg-surface/60 border border-border/60 rounded px-2 py-1 leading-snug">
+                                Kalem çizimi için bıçak açısı (<span className="font-mono">FC0</span>) ve AutoBlade derinlik (<span className="font-mono">TF</span>) komutları atlanır.
+                              </p>
+                            )}
                           </div>
 
                           {/* 2×3 Parametre Izgarası */}

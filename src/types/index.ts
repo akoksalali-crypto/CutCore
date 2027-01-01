@@ -212,6 +212,7 @@ export type SilhouetteToolKind =
   | "pen"
   | "heat-pen"
   | "emboss";
+export type SilhouetteCutAction = "cut" | "pop_out" | "score" | "sketch" | "stipple";
 export type CncOpMode =
   | "profile_outside"
   | "profile_inside"
@@ -474,6 +475,7 @@ export interface LayerConfig {
   penSwapPause?: boolean;
   vinylToolHolder?: 1 | 2;
   vinylToolKind?: SilhouetteToolKind;
+  vinylCutAction?: SilhouetteCutAction;
   vinylAutobladeDepth?: number;
   vinylForce?: number;
   vinylSpeed?: number;

@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use super::plotter_catalog::builtin_plotter_catalog;
+use super::silhouette_ble::{discover_ble_cutters, BleSilhouetteTransport};
 
 const ETX: u8 = 0x03;
 
@@ -12,7 +13,7 @@ const ETX: u8 = 0x03;
 pub struct DiscoveredCutter {
     pub id: String,
     pub name: String,
-    /// `"usbprint" | "serial" | "mock"`
+    /// `"usbprint" | "ble" | "serial" | "mock"`
     pub transport_kind: String,
     pub endpoint: String,
     pub vid: Option<u16>,
@@ -652,6 +653,8 @@ pub fn discover_silhouette_cutters() -> Vec<DiscoveredCutter> {
         }
     }
 
+    found.extend(discover_ble_cutters(2200));
+
     if let Ok(ports) = serialport::available_ports() {
         for p in ports {
             let low = p.port_name.to_ascii_lowercase();
@@ -687,6 +690,9 @@ fn open_transport(endpoint: &str) -> Result<Box<dyn SilhouetteTransport>, String
     let ep = endpoint.trim();
     if ep.starts_with("mock://") {
         return Ok(Box::new(MockSilhouetteTransport::cameo5_alpha_ready()));
+    }
+    if let Some(addr) = ep.strip_prefix("ble://") {
+        return Ok(Box::new(BleSilhouetteTransport::open(addr)?));
     }
     if let Some(rest) = ep.strip_prefix("usbprint://") {
         #[cfg(target_os = "windows")]
@@ -871,43 +877,87 @@ where
         }
     }
 
-    let chunk_size = if simulated {
-        (total / 24).clamp(48, 512)
-    } else {
-        1024
-    };
+    let is_ble = endpoint.trim().starts_with("ble://");
     let mut sent = 0_usize;
-    for chunk in raw_bytes.chunks(chunk_size) {
-        if cancel.load(Ordering::Relaxed) {
+    if is_ble {
+        let batches = split_gpgl_move_batches(raw_bytes, 1536);
+        for batch in batches {
+            if cancel.load(Ordering::Relaxed) {
+                on_progress(SilhouetteJobProgress {
+                    phase: "cancelled".to_string(),
+                    sent_bytes: sent,
+                    total_bytes: total,
+                    percent: ((sent as f64 / total as f64) * 100.0).clamp(0.0, 99.0),
+                    simulated,
+                    done: true,
+                    message: "Kesim gönderimi iptal edildi.".to_string(),
+                });
+                return Err("Kesim gönderimi kullanıcı tarafından iptal edildi.".to_string());
+            }
+            tx.write_all(batch)?;
+            sent += batch.len();
+            let pct = ((sent as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
             on_progress(SilhouetteJobProgress {
-                phase: "cancelled".to_string(),
+                phase: "sending".to_string(),
                 sent_bytes: sent,
                 total_bytes: total,
-                percent: ((sent as f64 / total as f64) * 100.0).clamp(0.0, 99.0),
+                percent: (pct * 10.0).round() / 10.0,
                 simulated,
-                done: true,
-                message: "Kesim gönderimi iptal edildi.".to_string(),
+                done: false,
+                message: format!("Bluetooth gönderiliyor: {sent}/{total} B"),
             });
-            return Err("Kesim gönderimi kullanıcı tarafından iptal edildi.".to_string());
+            if sent < total {
+                on_progress(SilhouetteJobProgress {
+                    phase: "sending".to_string(),
+                    sent_bytes: sent,
+                    total_bytes: total,
+                    percent: (pct * 10.0).round() / 10.0,
+                    simulated,
+                    done: false,
+                    message: format!("Bluetooth: kesici hazır bekleniyor ({sent}/{total} B)..."),
+                });
+                wait_ble_ready_between_batches(tx.as_mut(), cancel, 30_000)?;
+            }
         }
-        tx.write_all(chunk)?;
-        sent += chunk.len();
-        let pct = ((sent as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
-        on_progress(SilhouetteJobProgress {
-            phase: "sending".to_string(),
-            sent_bytes: sent,
-            total_bytes: total,
-            percent: (pct * 10.0).round() / 10.0,
-            simulated,
-            done: false,
-            message: if simulated {
-                format!("Simüle ediliyor: {sent}/{total} B")
-            } else {
-                format!("Gönderiliyor: {sent}/{total} B")
-            },
-        });
-        if simulated && sent < total {
-            std::thread::sleep(Duration::from_millis(70));
+        let _ = wait_ble_ready_between_batches(tx.as_mut(), cancel, 15_000);
+    } else {
+        let chunk_size = if simulated {
+            (total / 24).clamp(48, 512)
+        } else {
+            1024
+        };
+        for chunk in raw_bytes.chunks(chunk_size) {
+            if cancel.load(Ordering::Relaxed) {
+                on_progress(SilhouetteJobProgress {
+                    phase: "cancelled".to_string(),
+                    sent_bytes: sent,
+                    total_bytes: total,
+                    percent: ((sent as f64 / total as f64) * 100.0).clamp(0.0, 99.0),
+                    simulated,
+                    done: true,
+                    message: "Kesim gönderimi iptal edildi.".to_string(),
+                });
+                return Err("Kesim gönderimi kullanıcı tarafından iptal edildi.".to_string());
+            }
+            tx.write_all(chunk)?;
+            sent += chunk.len();
+            let pct = ((sent as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
+            on_progress(SilhouetteJobProgress {
+                phase: "sending".to_string(),
+                sent_bytes: sent,
+                total_bytes: total,
+                percent: (pct * 10.0).round() / 10.0,
+                simulated,
+                done: false,
+                message: if simulated {
+                    format!("Simüle ediliyor: {sent}/{total} B")
+                } else {
+                    format!("Gönderiliyor: {sent}/{total} B")
+                },
+            });
+            if simulated && sent < total {
+                std::thread::sleep(Duration::from_millis(70));
+            }
         }
     }
 
@@ -925,6 +975,82 @@ where
         },
     });
     Ok(total)
+}
+
+/// GP-GL akışını bıçak kalkmış `M` komutları öncesinde ve `ETX (0x03)` sınırlarında bloklara ayırır.
+/// `D` (bıçak yerde) komutları asla önceki `M` komutundan koparılmaz.
+pub fn split_gpgl_move_batches(raw: &[u8], max_batch_bytes: usize) -> Vec<&[u8]> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let limit = max_batch_bytes.max(1);
+    let mut out = Vec::new();
+    let mut batch_start = 0_usize;
+    let mut cmd_start = 0_usize;
+    let mut i = 0_usize;
+
+    while i < raw.len() {
+        if raw[i] == ETX {
+            let cmd_end = i + 1;
+            let cmd = &raw[cmd_start..cmd_end];
+            if cmd.first() == Some(&b'M')
+                && cmd_start > batch_start
+                && cmd_end - batch_start > limit
+            {
+                out.push(&raw[batch_start..cmd_start]);
+                batch_start = cmd_start;
+            }
+            cmd_start = cmd_end;
+        }
+        i += 1;
+    }
+
+    if batch_start < raw.len() {
+        out.push(&raw[batch_start..]);
+    }
+    out
+}
+
+fn wait_ble_ready_between_batches(
+    tx: &mut dyn SilhouetteTransport,
+    cancel: &AtomicBool,
+    max_wait_ms: u64,
+) -> Result<(), String> {
+    let sleep_cancelable = |ms: u64| -> Result<(), String> {
+        let mut waited = 0_u64;
+        while waited < ms {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Kesim gönderimi kullanıcı tarafından iptal edildi.".to_string());
+            }
+            let step = (ms - waited).min(100);
+            std::thread::sleep(Duration::from_millis(step));
+            waited += step;
+        }
+        Ok(())
+    };
+
+    sleep_cancelable(60)?;
+
+    let start = Instant::now();
+    let limit = Duration::from_millis(max_wait_ms.max(200));
+    while start.elapsed() < limit {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Kesim gönderimi kullanıcı tarafından iptal edildi.".to_string());
+        }
+        if tx.write_all(b"\x1b\x05").is_ok() {
+            if let Ok(reply) = tx.read_until_etx(2000) {
+                let (code, _) = decode_status_reply(&reply);
+                if code == "0" {
+                    return Ok(());
+                }
+                if code == "2" {
+                    return Err("Kesici medya yüklü değil bildirimi verdi (kod: 2).".to_string());
+                }
+            }
+        }
+        sleep_cancelable(250)?;
+    }
+    Ok(())
 }
 
 pub fn send_silhouette_to_endpoint(
@@ -1003,5 +1129,29 @@ mod tests {
         assert_eq!(reply, b"0\x03");
         assert_eq!(tx.resets, 1);
         assert_eq!(tx.reads, 2);
+    }
+
+    #[test]
+    fn split_gpgl_move_batches_splits_only_before_move_commands() {
+        let raw = b"TG1\x03M100,200\x03D300,400\x03D500,600\x03M700,800\x03D900,100\x03SO0\x03";
+        let batches = split_gpgl_move_batches(raw, 20);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0], b"TG1\x03M100,200\x03D300,400\x03D500,600\x03");
+        assert_eq!(batches[1], b"M700,800\x03D900,100\x03SO0\x03");
+        assert!(batches[1].starts_with(b"M"));
+    }
+
+    #[test]
+    fn ble_flow_control_waits_for_ready_status() {
+        let cancel = AtomicBool::new(false);
+        let mut ready_mock = MockSilhouetteTransport::cameo5_alpha_ready();
+        ready_mock.status_code = "0".into();
+        wait_ble_ready_between_batches(&mut ready_mock, &cancel, 1000).expect("ready must succeed");
+
+        let mut unloaded_mock = MockSilhouetteTransport::cameo5_alpha_ready();
+        unloaded_mock.status_code = "2".into();
+        let err = wait_ble_ready_between_batches(&mut unloaded_mock, &cancel, 1000)
+            .expect_err("unloaded must error");
+        assert!(err.contains("kod: 2"));
     }
 }

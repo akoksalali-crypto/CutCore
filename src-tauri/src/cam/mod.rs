@@ -7,6 +7,7 @@ pub mod nesting;
 pub mod plotter_catalog;
 pub mod post_processor;
 pub mod print_sheet;
+pub mod silhouette_ble;
 pub mod silhouette_gpgl;
 pub mod silhouette_transport;
 pub mod text_engine;

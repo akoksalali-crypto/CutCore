@@ -200,6 +200,7 @@ export interface SilhouetteDryRunResult {
     layerName: string;
     toolHolder: number;
     toolKind: string;
+    cutAction?: string;
     autobladeDepth: number;
     force: number;
     speed: number;
@@ -912,7 +913,7 @@ export const tauriApi = {
       Array<{
         id: string;
         name: string;
-        transportKind: "usbprint" | "serial" | "mock";
+        transportKind: "usbprint" | "ble" | "serial" | "mock";
         endpoint: string;
         vid: number | null;
         pid: number | null;
