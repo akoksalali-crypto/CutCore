@@ -946,6 +946,25 @@ export interface ShapeFillStyle {
   patternMirrorY?: boolean;
 }
 
+export type SketchFillPattern =
+  | "none"
+  | "lines"
+  | "cross_hatch"
+  | "grid"
+  | "concentric"
+  | "spiral"
+  | "stipple_grid";
+
+export interface ShapeSketchFill {
+  pattern: SketchFillPattern;
+  spacingMm: number;
+  angleDeg: number;
+  insetMm: number;
+  localPaths?: VectorSubpath[];
+  generatedWidthMm?: number;
+  generatedHeightMm?: number;
+}
+
 export interface RectShape {
   id: string;
   type: "rect";
@@ -959,6 +978,7 @@ export interface RectShape {
   /** Bağımsız 4 köşe yarıçapı (ekran görünümü: `[sol-üst, sağ-üst, sağ-alt, sol-alt]`). */
   cornerRadii?: [number, number, number, number];
   fillStyle?: ShapeFillStyle;
+  sketchFill?: ShapeSketchFill;
   groupId?: string;
   cutPriority?: number;
   powerScale?: number;
@@ -976,6 +996,7 @@ export interface CircleShape {
   height: number;
   rotation: number;
   fillStyle?: ShapeFillStyle;
+  sketchFill?: ShapeSketchFill;
   groupId?: string;
   cutPriority?: number;
   powerScale?: number;
@@ -1035,6 +1056,7 @@ export interface VectorShape {
   paths: VectorSubpath[];
   textMeta?: TextMeta;
   fillStyle?: ShapeFillStyle;
+  sketchFill?: ShapeSketchFill;
   groupId?: string;
   cutPriority?: number;
   powerScale?: number;

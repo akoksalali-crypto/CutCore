@@ -61,6 +61,7 @@ import type {
 } from "../types";
 
 import { hydrateShapesWithFillPatternDataUrls } from "../utils/shapeFillPatterns";
+import { expandShapesWithSketchFill } from "../utils/sketchFill";
 
 function stripLayerUiFields(layers: LayerConfig[]) {
   return layers.map(({ swatchColor: _swatch, ...rest }) => rest);
@@ -72,7 +73,7 @@ function stripSubpaths(paths: VectorSubpath[]) {
 
 /** Dev Base64 previewDataUrl ve UI-only alanlarını Rust IPC'ye göndermeden ayırır. */
 function stripShapeUiFields(shapes: CanvasShape[]) {
-  return shapes.map((shape) => {
+  return expandShapesWithSketchFill(shapes).map((shape) => {
     if (shape.type === "image") {
       const {
         previewDataUrl: _preview,
@@ -87,14 +88,14 @@ function stripShapeUiFields(shapes: CanvasShape[]) {
       return rest;
     }
     if (shape.type === "vector") {
-      const { locked: _l, textMeta: _tm, fillStyle: _fs, paths, ...rest } = shape;
+      const { locked: _l, textMeta: _tm, fillStyle: _fs, sketchFill: _sf, paths, ...rest } = shape;
       return {
         ...rest,
         paths: paths.map(({ bezierNodes: _bn, ...p }) => p),
       };
     }
     if (shape.type === "rect" || shape.type === "circle") {
-      const { locked: _l, fillStyle: _fs, ...rest } = shape;
+      const { locked: _l, fillStyle: _fs, sketchFill: _sf, ...rest } = shape;
       return rest;
     }
     const { locked: _l, ...rest } = shape;
@@ -103,7 +104,7 @@ function stripShapeUiFields(shapes: CanvasShape[]) {
 }
 
 function stripShapeUiFieldsForPrint(shapes: CanvasShape[]) {
-  return hydrateShapesWithFillPatternDataUrls(shapes).map((shape) => {
+  return expandShapesWithSketchFill(hydrateShapesWithFillPatternDataUrls(shapes)).map((shape) => {
     if (shape.type === "image") {
       const {
         previewDataUrl: _preview,
@@ -118,11 +119,15 @@ function stripShapeUiFieldsForPrint(shapes: CanvasShape[]) {
       return rest;
     }
     if (shape.type === "vector") {
-      const { locked: _l, textMeta: _tm, paths, ...rest } = shape;
+      const { locked: _l, textMeta: _tm, sketchFill: _sf, paths, ...rest } = shape;
       return {
         ...rest,
         paths: paths.map(({ bezierNodes: _bn, ...p }) => p),
       };
+    }
+    if (shape.type === "rect" || shape.type === "circle") {
+      const { locked: _l, sketchFill: _sf, ...rest } = shape;
+      return rest;
     }
     const { locked: _l, ...rest } = shape;
     return rest;

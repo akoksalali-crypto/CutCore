@@ -117,49 +117,39 @@ const TOOL_GROUPS: ToolGroup[] = [
   },
 ];
 
-const EDIT_TOOL_GROUPS: ToolGroup[] = [
-  {
-    id: "path_edit",
-    label: "Yol & Düğüm Araçları",
-    shortLabel: "Yol",
-    items: [
-      { id: "edit_nodes", label: "Düğüm Düzenleme", shortLabel: "Düğüm", shortcut: "N", icon: <Waypoints className="w-4 h-4" /> },
-      {
-        id: "radius",
-        label: "Köşe Radius (Bağımsız)",
-        shortLabel: "Radius",
-        shortcut: "F",
-        icon: <RadiusCornerIcon />,
-        activeClass: "bg-amber-500/20 border-amber-500 text-amber-400",
-      },
-      {
-        id: "start_point",
-        label: "Başlangıç Noktası",
-        shortLabel: "Başl.",
-        shortcut: "O",
-        icon: <StartPointIcon />,
-        activeClass: "bg-emerald-500/20 border-emerald-500 text-emerald-400",
-      },
-      {
-        id: "tabs",
-        label: "Manuel Sekme (Köprü)",
-        shortLabel: "Sekme",
-        shortcut: "B",
-        icon: (
-          <svg viewBox="0 0 24 24" className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M2 16h6" />
-            <path d="M16 16h6" />
-            <path d="M8 16a4 4 0 0 1 8 0" />
-            <circle cx="12" cy="8" r="2" fill="currentColor" stroke="none" />
-          </svg>
-        ),
-        activeClass: "bg-orange-500/20 border-orange-500 text-orange-400",
-      },
-    ],
-  },
-];
-
 const STANDALONE_EDIT_TOOLS: ToolItem[] = [
+  { id: "edit_nodes", label: "Düğüm Düzenleme", shortLabel: "Düğüm", shortcut: "N", icon: <Waypoints className="w-4 h-4" /> },
+  {
+    id: "radius",
+    label: "Köşe Radius (Bağımsız)",
+    shortLabel: "Radius",
+    shortcut: "F",
+    icon: <RadiusCornerIcon />,
+    activeClass: "bg-amber-500/20 border-amber-500 text-amber-400",
+  },
+  {
+    id: "start_point",
+    label: "Başlangıç Noktası",
+    shortLabel: "Başl.",
+    shortcut: "O",
+    icon: <StartPointIcon />,
+    activeClass: "bg-emerald-500/20 border-emerald-500 text-emerald-400",
+  },
+  {
+    id: "tabs",
+    label: "Manuel Sekme (Köprü)",
+    shortLabel: "Sekme",
+    shortcut: "B",
+    icon: (
+      <svg viewBox="0 0 24 24" className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M2 16h6" />
+        <path d="M16 16h6" />
+        <path d="M8 16a4 4 0 0 1 8 0" />
+        <circle cx="12" cy="8" r="2" fill="currentColor" stroke="none" />
+      </svg>
+    ),
+    activeClass: "bg-orange-500/20 border-orange-500 text-orange-400",
+  },
   {
     id: "virtual_delete",
     label: "Sanal Segment Sil (Corel X)",
@@ -188,7 +178,7 @@ const STANDALONE_EDIT_TOOLS: ToolItem[] = [
   { id: "laser_pos", label: "Lazeri Taşı (Tıkla)", shortLabel: "Taşı", shortcut: "K", icon: <Crosshair className="w-4 h-4" /> },
 ];
 
-const ALL_TOOL_GROUPS: ToolGroup[] = [...TOOL_GROUPS, ...EDIT_TOOL_GROUPS];
+const ALL_TOOL_GROUPS: ToolGroup[] = [...TOOL_GROUPS];
 
 export function LeftToolbar({
   orientation = "vertical",
@@ -202,7 +192,6 @@ export function LeftToolbar({
   const [lastToolByGroup, setLastToolByGroup] = useState<Record<string, ToolMode>>({
     shapes: "rect",
     draw: "pen",
-    path_edit: "edit_nodes",
   });
   const flyoutRef = useRef<HTMLDivElement | null>(null);
   const toolbarRef = useRef<HTMLElement | null>(null);
@@ -752,7 +741,6 @@ export function LeftToolbar({
 
         {divider}
 
-        {EDIT_TOOL_GROUPS.map(renderGroupTrigger)}
         {STANDALONE_EDIT_TOOLS.map(renderToolBtn)}
 
         {activeTool === "radius" && (

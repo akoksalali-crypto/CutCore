@@ -18,6 +18,8 @@ export interface DockablePanelCardProps {
   onMovePosition: (pos: { x: number; y: number }) => void;
   zIndex: number;
   onFocusFloat: () => void;
+  floatWidthClass?: string;
+  dockTooltip?: string;
   children: ReactNode;
 }
 
@@ -36,6 +38,8 @@ export function DockablePanelCard({
   onMovePosition,
   zIndex,
   onFocusFloat,
+  floatWidthClass = "w-[296px]",
+  dockTooltip = "Sağ panele geri sabitle",
   children,
 }: DockablePanelCardProps) {
   const dragRef = useRef<{
@@ -111,7 +115,7 @@ export function DockablePanelCard({
             <button
               type="button"
               onClick={onToggleFloat}
-              title="Sağ panele geri sabitle"
+              title={dockTooltip}
               className="h-5 w-5 rounded border border-border bg-panel hover:border-accent hover:text-accent flex items-center justify-center text-muted"
             >
               <Pin className="w-3 h-3" />
@@ -144,11 +148,11 @@ export function DockablePanelCard({
       <div
         onMouseDown={onFocusFloat}
         style={{
-          left: Math.max(8, Math.min(window.innerWidth - 120, position.x)),
+          left: Math.max(8, Math.min(window.innerWidth - 160, position.x)),
           top: Math.max(8, Math.min(window.innerHeight - 48, position.y)),
           zIndex,
         }}
-        className="fixed w-[296px] max-h-[82vh] flex flex-col rounded-xl border border-border bg-panel/98 backdrop-blur-sm shadow-2xl overflow-hidden"
+        className={`fixed ${floatWidthClass} max-h-[82vh] flex flex-col rounded-xl border border-border bg-panel/98 backdrop-blur-sm shadow-2xl overflow-hidden`}
       >
         {headerContent}
         {!collapsed && (

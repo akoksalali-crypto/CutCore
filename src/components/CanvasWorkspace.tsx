@@ -82,6 +82,11 @@ import {
   getHatchTileCanvas,
 } from "../utils/fillRender";
 import { drawShapeVisualFill, hasActiveVisualFill } from "../utils/shapeFillPatterns";
+import {
+  drawShapeSketchFill,
+  hasActiveSketchFill,
+  shapeToLocalClosedPolylines,
+} from "../utils/sketchFill";
 import { computeCroppedWorldTransform, computeKonvaCropPixels } from "../utils/imageCrop";
 import {
   DEFAULT_STICKER_CONTOUR_OPTIONS,
@@ -613,6 +618,7 @@ export function CanvasWorkspace() {
     lastPatch: Partial<VectorShape> | null;
   } | null>(null);
   const flatPathsHydratedRef = useRef<Set<string>>(new Set());
+  const sketchSyncBusyRef = useRef<Map<string, string>>(new Map());
   const [draggingNewGuide, setDraggingNewGuide] = useState<
     | { axis: "x" | "y"; worldMm: number; viewportPx: number; overRuler: boolean }
     | { axis: "xy"; worldMmX: number; worldMmY: number; viewportPxX: number; viewportPxY: number; overRuler: boolean }
@@ -1163,6 +1169,64 @@ export function CanvasWorkspace() {
         flatPathsHydratedRef.current.delete(id);
       });
   }, [activeLiveTextShape, updateShapeSilent]);
+
+  // Şekil boyutu değiştiğinde veya localPaths eksikse canlı sketch dolgusunu yenile
+  useEffect(() => {
+    const pending: Array<{
+      id: string;
+      sig: string;
+      shape: Exclude<CanvasShape, { type: "line" } | { type: "image" }>;
+    }> = [];
+    for (const sh of shapes) {
+      if (sh.type === "line" || sh.type === "image") continue;
+      const sf = sh.sketchFill;
+      if (!sf || sf.pattern === "none") {
+        sketchSyncBusyRef.current.delete(sh.id);
+        continue;
+      }
+      const needsGen =
+        !sf.localPaths ||
+        Math.abs(sh.width - (sf.generatedWidthMm ?? -1)) > 0.25 ||
+        Math.abs(sh.height - (sf.generatedHeightMm ?? -1)) > 0.25;
+      if (!needsGen) continue;
+      const sig = `${sf.pattern}|${sf.spacingMm}|${sf.angleDeg}|${sf.insetMm}|${sh.width.toFixed(1)}|${sh.height.toFixed(1)}`;
+      if (sketchSyncBusyRef.current.get(sh.id) === sig) continue;
+      pending.push({ id: sh.id, sig, shape: sh });
+    }
+    if (pending.length === 0) return;
+    const timer = window.setTimeout(() => {
+      for (const item of pending) {
+        sketchSyncBusyRef.current.set(item.id, item.sig);
+        const polys = shapeToLocalClosedPolylines(item.shape);
+        const sf = item.shape.sketchFill!;
+        if (polys.length === 0 || sf.pattern === "none") continue;
+        void tauriApi
+          .generateSketchFill({
+            paths: polys,
+            pattern: sf.pattern,
+            spacingMm: Math.max(0.3, sf.spacingMm),
+            angleDeg: sf.angleDeg,
+            insetMm: Math.max(0, sf.insetMm),
+          })
+          .then((res) => {
+            const latest = useAppStore.getState().shapes.find((s) => s.id === item.id);
+            if (!latest || latest.type === "line" || latest.type === "image" || !latest.sketchFill) return;
+            updateShapeSilent(item.id, {
+              sketchFill: {
+                ...latest.sketchFill,
+                localPaths: res.paths,
+                generatedWidthMm: latest.width,
+                generatedHeightMm: latest.height,
+              },
+            });
+          })
+          .catch(() => {
+            sketchSyncBusyRef.current.delete(item.id);
+          });
+      }
+    }, 140);
+    return () => window.clearTimeout(timer);
+  }, [shapes, updateShapeSilent]);
 
   const inlineTextShape = useMemo(
     () =>
@@ -4296,6 +4360,17 @@ export function CanvasWorkspace() {
                 () => stageRef.current?.batchDraw(),
               );
             }
+            if (hasActiveSketchFill(shape)) {
+              drawShapeSketchFill(
+                ctx._context as CanvasRenderingContext2D,
+                shape,
+                wPx,
+                hPx,
+                PX_PER_MM,
+                effectiveStroke,
+                Math.max(0.75 / scale, strokeWidth * 0.85),
+              );
+            }
             ctx.save();
             ctx.beginPath();
             for (const sub of shape.paths) {
@@ -4657,6 +4732,8 @@ export function CanvasWorkspace() {
     const shapeFill = style.showFill ? "rgba(0,0,0,0.001)" : undefined;
     const shapeDash = style.nonOutputDimmed && !isSelected ? [5 / scale, 4 / scale] : undefined;
     const useVisualFill = effectiveRenderMode !== "wireframe" && hasActiveVisualFill(shape) && Boolean(shape.fillStyle);
+    const useSketchFill = hasActiveSketchFill(shape);
+    const useCustomScene = useVisualFill || useSketchFill;
     const isPatternPanTarget =
       patternPanMode &&
       isSelected &&
@@ -4677,7 +4754,7 @@ export function CanvasWorkspace() {
         rBr * PX_PER_MM,
         rBl * PX_PER_MM,
       ];
-      if (useVisualFill && shape.fillStyle) {
+      if (useCustomScene) {
         return (
           <Shape
             key={shape.id}
@@ -4720,15 +4797,28 @@ export function CanvasWorkspace() {
             sceneFunc={(ctx, konvaShape) => {
               const p = new Path2D();
               appendRoundedRectPath(p, 0, 0, wPx, hPx, cornerPx);
-              drawShapeVisualFill(
-                ctx._context as CanvasRenderingContext2D,
-                p,
-                { x: 0, y: 0, width: wPx, height: hPx },
-                shape.fillStyle!,
-                PX_PER_MM,
-                () => stageRef.current?.batchDraw(),
-              );
               const rawCtx = ctx._context as CanvasRenderingContext2D;
+              if (useVisualFill && shape.fillStyle) {
+                drawShapeVisualFill(
+                  rawCtx,
+                  p,
+                  { x: 0, y: 0, width: wPx, height: hPx },
+                  shape.fillStyle,
+                  PX_PER_MM,
+                  () => stageRef.current?.batchDraw(),
+                );
+              }
+              if (useSketchFill) {
+                drawShapeSketchFill(
+                  rawCtx,
+                  shape,
+                  wPx,
+                  hPx,
+                  PX_PER_MM,
+                  shapeStroke,
+                  Math.max(0.75 / scale, strokeWidth * 0.85),
+                );
+              }
               rawCtx.save();
               rawCtx.strokeStyle = shapeStroke;
               rawCtx.lineWidth = strokeWidth;
@@ -4786,7 +4876,7 @@ export function CanvasWorkspace() {
       );
     }
 
-    if (useVisualFill && shape.fillStyle) {
+    if (useCustomScene) {
       return (
         <Shape
           key={shape.id}
@@ -4829,15 +4919,28 @@ export function CanvasWorkspace() {
           sceneFunc={(ctx, konvaShape) => {
             const p = new Path2D();
             p.ellipse(wPx / 2, hPx / 2, Math.max(0.1, wPx / 2), Math.max(0.1, hPx / 2), 0, 0, Math.PI * 2);
-            drawShapeVisualFill(
-              ctx._context as CanvasRenderingContext2D,
-              p,
-              { x: 0, y: 0, width: wPx, height: hPx },
-              shape.fillStyle!,
-              PX_PER_MM,
-              () => stageRef.current?.batchDraw(),
-            );
             const rawCtx = ctx._context as CanvasRenderingContext2D;
+            if (useVisualFill && shape.fillStyle) {
+              drawShapeVisualFill(
+                rawCtx,
+                p,
+                { x: 0, y: 0, width: wPx, height: hPx },
+                shape.fillStyle,
+                PX_PER_MM,
+                () => stageRef.current?.batchDraw(),
+              );
+            }
+            if (useSketchFill) {
+              drawShapeSketchFill(
+                rawCtx,
+                shape,
+                wPx,
+                hPx,
+                PX_PER_MM,
+                shapeStroke,
+                Math.max(0.75 / scale, strokeWidth * 0.85),
+              );
+            }
             rawCtx.save();
             rawCtx.strokeStyle = shapeStroke;
             rawCtx.lineWidth = strokeWidth;

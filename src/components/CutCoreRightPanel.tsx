@@ -14,6 +14,7 @@ import {
   LayoutGrid,
   Move,
   Palette,
+  PenTool,
   Pin,
   Plus,
   Printer,
@@ -75,9 +76,15 @@ import {
   computeRegistrationMarksLayout,
   countShapesInForbiddenZones,
 } from "../utils/registrationMarks";
+import {
+  DEFAULT_SKETCH_FILL,
+  SKETCH_FILL_PATTERNS,
+  buildReleasedSketchVectorShape,
+  shapeToLocalClosedPolylines,
+} from "../utils/sketchFill";
 import { DockablePanelCard } from "./DockablePanelCard";
 import { NumericInput } from "./NumericInput";
-import type { ImageShape, ShapeFillStyle } from "../types";
+import type { ImageShape, ShapeFillStyle, ShapeSketchFill, SketchFillPattern, VectorShape } from "../types";
 
 const PANEL_LAYOUT_KEY = "cutcore-right-panel-layout-v1";
 const PANEL_LABELS: Record<string, string> = {
@@ -85,6 +92,7 @@ const PANEL_LABELS: Record<string, string> = {
   regmarks: "Hizalama İşaretleri",
   image: "Görsel & Sticker",
   fill: "Dolgu Stili",
+  sketch: "Çizim & Sketch",
   vinyl_tools: "Vinil Araçlar",
   layers: "Katmanlar",
 };
@@ -98,7 +106,7 @@ interface PanelLayoutState {
 
 function loadPanelLayout(): PanelLayoutState {
   const defaults: PanelLayoutState = {
-    collapsed: { regmarks: true, vinyl_tools: true },
+    collapsed: { regmarks: true, sketch: true, vinyl_tools: true },
     floating: {},
     positions: {},
     zOrder: [],
@@ -232,9 +240,12 @@ export function CutCoreRightPanel() {
     return 35 + Math.min(9, idx >= 0 ? idx : 0);
   };
   const floatingIds = Object.keys(panelLayout.floating).filter((k) => panelLayout.floating[k]);
-  const [fillTabOverride, setFillTabOverride] = useState<"solid" | "gradient" | "pattern">("pattern");
+  const [_fillTabOverride, setFillTabOverride] = useState<"none" | "solid" | "gradient" | "pattern">("none");
   const patternFileRef = useRef<HTMLInputElement | null>(null);
   const fillSliderPreRef = useRef<Array<{ id: string; fillStyle: ShapeFillStyle | undefined }> | null>(null);
+  const sketchReqRef = useRef(0);
+  const sketchTimerRef = useRef<number | null>(null);
+  const [busySketch, setBusySketch] = useState(false);
   const patternThumbs = useMemo(
     () =>
       BUILTIN_FILL_PATTERNS.map((p) => ({
@@ -272,12 +283,13 @@ export function CutCoreRightPanel() {
   );
   const primaryFillable = fillableSelected[0] ?? null;
   const activeFillStyle = primaryFillable?.fillStyle;
-  const effectiveFillTab: "solid" | "gradient" | "pattern" =
+  const isFilled = Boolean(activeFillStyle && activeFillStyle.kind !== "none");
+  const effectiveFillTab: "none" | "solid" | "gradient" | "pattern" =
     activeFillStyle?.kind === "solid" ||
     activeFillStyle?.kind === "gradient" ||
     activeFillStyle?.kind === "pattern"
       ? activeFillStyle.kind
-      : fillTabOverride;
+      : "none";
 
   const applyFillToSelected = (
     next: ShapeFillStyle | undefined | ((cur: ShapeFillStyle | undefined) => ShapeFillStyle),
@@ -313,6 +325,109 @@ export function CutCoreRightPanel() {
         updateShape(item.id, { fillStyle: finalFill });
       }
     }
+  };
+
+  const activeSketchFill: ShapeSketchFill | undefined = primaryFillable?.sketchFill;
+
+  const regenerateSketchForTargets = (
+    targets: Array<Exclude<typeof shapes[number], { type: "line" } | { type: "image" }>>,
+    cfg: Omit<ShapeSketchFill, "localPaths" | "generatedWidthMm" | "generatedHeightMm">,
+    commit = false,
+  ) => {
+    if (cfg.pattern === "none") {
+      for (const sh of targets) {
+        if (commit) updateShape(sh.id, { sketchFill: undefined });
+        else updateShapeSilent(sh.id, { sketchFill: undefined });
+      }
+      return;
+    }
+    const reqId = ++sketchReqRef.current;
+    if (sketchTimerRef.current !== null) {
+      window.clearTimeout(sketchTimerRef.current);
+    }
+    sketchTimerRef.current = window.setTimeout(() => {
+      setBusySketch(true);
+      void Promise.all(
+        targets.map(async (sh) => {
+          const polys = shapeToLocalClosedPolylines(sh);
+          if (polys.length === 0 || cfg.pattern === "none") return;
+          const res = await tauriApi.generateSketchFill({
+            paths: polys,
+            pattern: cfg.pattern,
+            spacingMm: Math.max(0.3, cfg.spacingMm),
+            angleDeg: cfg.angleDeg,
+            insetMm: Math.max(0, cfg.insetMm),
+          });
+          if (reqId !== sketchReqRef.current) return;
+          const nextSf: ShapeSketchFill = {
+            ...cfg,
+            localPaths: res.paths,
+            generatedWidthMm: sh.width,
+            generatedHeightMm: sh.height,
+          };
+          if (commit) updateShape(sh.id, { sketchFill: nextSf });
+          else updateShapeSilent(sh.id, { sketchFill: nextSf });
+        }),
+      )
+        .catch((err) => {
+          if (reqId === sketchReqRef.current) {
+            pushToast("error", `Sketch dolgu hatası: ${errorToText(err)}`);
+          }
+        })
+        .finally(() => {
+          if (reqId === sketchReqRef.current) setBusySketch(false);
+        });
+    }, 90);
+  };
+
+  const applySketchPatch = (
+    patch: Partial<ShapeSketchFill>,
+    commit = false,
+  ) => {
+    if (fillableSelected.length === 0) return;
+    const base = primaryFillable?.sketchFill ?? DEFAULT_SKETCH_FILL;
+    const nextCfg = {
+      pattern: patch.pattern ?? base.pattern,
+      spacingMm: patch.spacingMm ?? base.spacingMm,
+      angleDeg: patch.angleDeg ?? base.angleDeg,
+      insetMm: patch.insetMm ?? base.insetMm,
+    };
+    for (const sh of fillableSelected) {
+      if (nextCfg.pattern === "none") {
+        updateShape(sh.id, { sketchFill: undefined });
+      } else {
+        updateShapeSilent(sh.id, {
+          sketchFill: {
+            ...(sh.sketchFill ?? {}),
+            ...nextCfg,
+          },
+        });
+      }
+    }
+    if (nextCfg.pattern !== "none") {
+      regenerateSketchForTargets(fillableSelected, nextCfg, commit);
+    }
+  };
+
+  const handleReleaseSketchEffects = () => {
+    const drawLayerId =
+      layers.find((l) => l.id === "layer-draw" || l.name.toLowerCase().includes("çizim"))?.id ??
+      primaryFillable?.layerId ??
+      "layer-cut";
+    const released: VectorShape[] = [];
+    for (const sh of fillableSelected) {
+      const vec = buildReleasedSketchVectorShape(sh, createShapeId("sketch"), drawLayerId);
+      if (vec) released.push(vec);
+    }
+    if (released.length === 0) {
+      pushToast("info", "Ayırılacak aktif sketch dolgusu bulunamadı.");
+      return;
+    }
+    for (const sh of fillableSelected) {
+      if (sh.sketchFill) updateShape(sh.id, { sketchFill: undefined });
+    }
+    addShapes(released, true);
+    pushToast("success", `${released.length} sketch dolgusu bağımsız vektör yoluna ayrıldı.`);
   };
 
   const handleApplyMaskToImage = async (
@@ -1503,11 +1618,12 @@ export function CutCoreRightPanel() {
           }
         >
 
-          {/* 3 Sekme: Düz Renk / Gradyan / Desen */}
-          <div className="grid grid-cols-3 gap-1">
+          {/* 4 Sekme: İçi Boş / Düz Renk / Gradyan / Desen */}
+          <div className="grid grid-cols-4 gap-1">
             {(
               [
-                { id: "solid", label: "Düz Renk" },
+                { id: "none", label: "İçi Boş" },
+                { id: "solid", label: "Düz" },
                 { id: "gradient", label: "Gradyan" },
                 { id: "pattern", label: "Desen" },
               ] as const
@@ -1519,7 +1635,9 @@ export function CutCoreRightPanel() {
                   type="button"
                   onClick={() => {
                     setFillTabOverride(tab.id);
-                    if (tab.id === "solid") {
+                    if (tab.id === "none") {
+                      applyFillToSelected(undefined);
+                    } else if (tab.id === "solid") {
                       applyFillToSelected((cur) => ({
                         ...DEFAULT_SOLID_FILL,
                         ...(cur?.kind === "solid" ? cur : {}),
@@ -1542,7 +1660,7 @@ export function CutCoreRightPanel() {
                       }));
                     }
                   }}
-                  className={`h-7 rounded-md border text-[11px] font-medium transition-colors ${
+                  className={`h-7 rounded-md border text-[10px] font-medium transition-colors whitespace-nowrap ${
                     active
                       ? "border-emerald-500 bg-emerald-500/20 text-emerald-700 font-semibold"
                       : "border-border bg-panel text-muted hover:text-text"
@@ -1554,8 +1672,14 @@ export function CutCoreRightPanel() {
             })}
           </div>
 
+          {!isFilled && (
+            <div className="text-[10px] text-muted bg-panel/60 border border-border/60 rounded-md px-2 py-1.5">
+              İçi boş — baskıda yalnızca dış kontur kullanılır, iç alan doldurulmaz.
+            </div>
+          )}
+
           {/* Düz Renk Sekmesi */}
-          {effectiveFillTab === "solid" && (
+          {isFilled && effectiveFillTab === "solid" && (
             <div className="space-y-2">
               <div className="grid grid-cols-8 gap-1">
                 {SOLID_FILL_SWATCHES.map((sw) => {
@@ -2017,6 +2141,196 @@ export function CutCoreRightPanel() {
                   className="w-full accent-emerald-500"
                 />
               </div>
+            </div>
+          )}
+        </DockablePanelCard>
+      )}
+
+      {/* 2.6. Çizim & Sketch Dolgu (Silhouette Çizim ve Noktalama) */}
+      {fillableSelected.length > 0 && primaryFillable && (
+        <DockablePanelCard
+          id="sketch"
+          title="Çizim & Sketch Dolgu"
+          icon={<PenTool className="w-3.5 h-3.5 text-cyan-600" />}
+          badge={activeSketchFill && activeSketchFill.pattern !== "none" ? "Aktif" : null}
+          accentClass={activeSketchFill && activeSketchFill.pattern !== "none" ? "text-cyan-700" : "text-muted"}
+          cardClass={
+            activeSketchFill && activeSketchFill.pattern !== "none"
+              ? "border-cyan-500/45 bg-cyan-500/5"
+              : "border-border bg-surface/60"
+          }
+          collapsed={Boolean(panelLayout.collapsed.sketch)}
+          onToggleCollapse={() => togglePanelCollapse("sketch")}
+          floating={Boolean(panelLayout.floating.sketch)}
+          onToggleFloat={() => togglePanelFloat("sketch")}
+          position={panelLayout.positions.sketch ?? { x: 165, y: 155 }}
+          onMovePosition={(pos) => moveFloatingPanel("sketch", pos)}
+          zIndex={getPanelZ("sketch")}
+          onFocusFloat={() => focusFloatingPanel("sketch")}
+        >
+          <div className="grid grid-cols-6 gap-1">
+            {SKETCH_FILL_PATTERNS.map((pat) => {
+              const curPat: SketchFillPattern = activeSketchFill?.pattern ?? "none";
+              const active = curPat === pat.id;
+              return (
+                <button
+                  key={pat.id}
+                  type="button"
+                  title={pat.label}
+                  onClick={() => applySketchPatch({ pattern: pat.id }, true)}
+                  className={`h-8 rounded-md border flex items-center justify-center transition-colors ${
+                    active
+                      ? "border-cyan-600 bg-cyan-500/20 text-cyan-700 ring-1 ring-cyan-400"
+                      : "border-border bg-panel text-muted hover:text-text hover:border-cyan-500/50"
+                  }`}
+                >
+                  <svg viewBox="0 0 24 24" className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="1.7">
+                    {pat.id === "none" && (
+                      <>
+                        <rect x="4" y="4" width="16" height="16" rx="1.5" />
+                        <path d="M5 5l14 14M19 5L5 19" />
+                      </>
+                    )}
+                    {pat.id === "grid" && (
+                      <>
+                        <circle cx="12" cy="12" r="8" />
+                        <path d="M7 9h10M7 15h10M9 7v10M15 7v10" />
+                      </>
+                    )}
+                    {pat.id === "lines" && (
+                      <>
+                        <circle cx="12" cy="12" r="8" />
+                        <path d="M5.5 9h13M4.5 12h15M5.5 15h13" />
+                      </>
+                    )}
+                    {pat.id === "concentric" && (
+                      <>
+                        <circle cx="12" cy="12" r="8" />
+                        <circle cx="12" cy="12" r="5" />
+                        <circle cx="12" cy="12" r="2" />
+                      </>
+                    )}
+                    {pat.id === "spiral" && (
+                      <path
+                        strokeLinecap="round"
+                        d="M12 12c0-1.2 1.2-1.8 2.2-1.2 1.6 1 1.5 3.4-.2 4.6-2.5 1.8-6.2.8-7.4-2.2-1.4-3.7.8-8 4.8-8.8 4.4-.9 8.6 2.2 8.9 6.8"
+                      />
+                    )}
+                    {pat.id === "stipple_grid" && (
+                      <>
+                        <circle cx="7" cy="7" r="1.2" fill="currentColor" stroke="none" />
+                        <circle cx="12" cy="7" r="1.2" fill="currentColor" stroke="none" />
+                        <circle cx="17" cy="7" r="1.2" fill="currentColor" stroke="none" />
+                        <circle cx="9.5" cy="12" r="1.2" fill="currentColor" stroke="none" />
+                        <circle cx="14.5" cy="12" r="1.2" fill="currentColor" stroke="none" />
+                        <circle cx="7" cy="17" r="1.2" fill="currentColor" stroke="none" />
+                        <circle cx="12" cy="17" r="1.2" fill="currentColor" stroke="none" />
+                        <circle cx="17" cy="17" r="1.2" fill="currentColor" stroke="none" />
+                      </>
+                    )}
+                  </svg>
+                </button>
+              );
+            })}
+          </div>
+
+          {activeSketchFill && activeSketchFill.pattern !== "none" ? (
+            <div className="space-y-2">
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[10px] text-muted">
+                  <span>Aralıklar</span>
+                  <span className="font-mono text-text">
+                    {activeSketchFill.spacingMm.toFixed(2)} mm
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="range"
+                    min={0.4}
+                    max={15}
+                    step={0.1}
+                    value={activeSketchFill.spacingMm}
+                    onChange={(e) => applySketchPatch({ spacingMm: Number(e.target.value) }, false)}
+                    onPointerUp={() => applySketchPatch({}, true)}
+                    className="flex-1 accent-cyan-600"
+                  />
+                  <NumericInput
+                    min={0.3}
+                    max={25}
+                    step={0.1}
+                    value={activeSketchFill.spacingMm}
+                    onChange={(v) => applySketchPatch({ spacingMm: v }, true)}
+                    className="w-12 h-6 rounded bg-panel border border-border px-1 font-mono text-[10px] text-right text-text"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[10px] text-muted">
+                  <span>Açı</span>
+                  <span className="font-mono text-text">{activeSketchFill.angleDeg.toFixed(0)}°</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="range"
+                    min={-90}
+                    max={90}
+                    step={1}
+                    value={activeSketchFill.angleDeg}
+                    onChange={(e) => applySketchPatch({ angleDeg: Number(e.target.value) }, false)}
+                    onPointerUp={() => applySketchPatch({}, true)}
+                    className="flex-1 accent-cyan-600"
+                  />
+                  <NumericInput
+                    min={-180}
+                    max={180}
+                    step={1}
+                    value={activeSketchFill.angleDeg}
+                    onChange={(v) => applySketchPatch({ angleDeg: v }, true)}
+                    className="w-12 h-6 rounded bg-panel border border-border px-1 font-mono text-[10px] text-right text-text"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[10px] text-muted">
+                  <span>İç Boşluk (Inset)</span>
+                  <span className="font-mono text-text">{activeSketchFill.insetMm.toFixed(1)} mm</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="range"
+                    min={0}
+                    max={6}
+                    step={0.1}
+                    value={activeSketchFill.insetMm}
+                    onChange={(e) => applySketchPatch({ insetMm: Number(e.target.value) }, false)}
+                    onPointerUp={() => applySketchPatch({}, true)}
+                    className="flex-1 accent-cyan-600"
+                  />
+                  <NumericInput
+                    min={0}
+                    max={15}
+                    step={0.1}
+                    value={activeSketchFill.insetMm}
+                    onChange={(v) => applySketchPatch({ insetMm: v }, true)}
+                    className="w-12 h-6 rounded bg-panel border border-border px-1 font-mono text-[10px] text-right text-text"
+                  />
+                </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={busySketch || !activeSketchFill.localPaths?.length}
+                onClick={handleReleaseSketchEffects}
+                className="w-full h-7 rounded-md border border-cyan-600/50 bg-cyan-500/15 hover:bg-cyan-500/25 text-[11px] font-semibold text-cyan-800 disabled:opacity-40"
+              >
+                {busySketch ? "Hesaplanıyor..." : "Boşaltma Efektleri (Vektöre Ayır)"}
+              </button>
+            </div>
+          ) : (
+            <div className="text-[10px] text-muted">
+              Kalem / folyo çizim dolgusu uygulamak için yukarıdan bir desen seçin.
             </div>
           )}
         </DockablePanelCard>

@@ -1,18 +1,30 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  ChevronsUpDown,
   Copy,
   Cpu,
   Download,
+  EyeOff,
   FlipHorizontal2,
   FlipVertical2,
   Grid,
+  GripVertical,
+  Info,
   Layers,
   Minus,
   PenTool,
+  PictureInPicture2,
+  Pin,
+  Plug,
   Plus,
   Printer,
   Redo2,
@@ -21,25 +33,42 @@ import {
   RotateCw,
   Save,
   Send,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   Undo2,
   Upload,
   X,
-  ArrowDown,
-  ArrowUp,
-  AlertTriangle,
-  Info,
 } from "lucide-react";
 import { createShapeId, useAppStore } from "../store/useAppStore";
 import { errorToText, tauriApi, type SilhouetteJobProgress } from "../services/tauriApi";
 import { SilhouettePreviewCanvas } from "./SilhouettePreviewCanvas";
+import { DockablePanelCard } from "./DockablePanelCard";
 import { NumericInput } from "./NumericInput";
 import { buildVectorShapeFromPolylines, getSelectionBounds, remapShapeBounds, shapeToWorldPolylines, translateShape } from "../utils/cadGeometry";
 import { assignDesignsToLabelCells, computeFitScaleForCell, computeLabelGridLayout, findNearestLabelCell, type LabelFillOrder } from "../utils/labelGrid";
 import { LabelGridPanel } from "./LabelGridPanel";
 import { resolveMaterialBoundsMm } from "../utils/workspaceMaterial";
 import { getPatternPreviewDataUrl, resolveFillOpacity } from "../utils/shapeFillPatterns";
+
+function resolvePrintPreviewStroke(
+  hex: string,
+  layerId: string,
+  layers: LayerConfig[],
+): string {
+  const layer = layers.find((l) => l.id === layerId);
+  const candidate = (layer?.swatchColor || hex || "#111827").trim();
+  const m = /^#?([0-9a-fA-F]{6})$/.exec(candidate);
+  if (m) {
+    const n = parseInt(m[1], 16);
+    const r = ((n >> 16) & 255) / 255;
+    const g = ((n >> 8) & 255) / 255;
+    const b = (n & 255) / 255;
+    const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if (lum > 0.72) return "#111827";
+  }
+  return candidate.startsWith("#") ? candidate : `#${candidate}`;
+}
 import {
   STICKER_CUT_MODE_LABELS,
   generateStickerContoursForImages,
@@ -79,7 +108,63 @@ import {
   pushVinylHistory,
   type VinylHistoryState,
 } from "../utils/vinylHistory";
-import type { CanvasShape, ImageShape, NestPartInput, SilhouetteToolKind, VectorShape, VectorSubpath } from "../types";
+import type { CanvasShape, ImageShape, LayerConfig, NestPartInput, SilhouetteToolKind, VectorShape, VectorSubpath } from "../types";
+
+type SendColumnId = "device_send" | "preview" | "layers";
+type SendPanelId = "device" | "media" | "actions" | "layers";
+
+const SEND_LAYOUT_STORAGE_KEY = "cutcore-send-layout-v1";
+const DEFAULT_SEND_COL_ORDER: SendColumnId[] = ["device_send", "preview", "layers"];
+const SEND_PANEL_LABELS: Record<SendPanelId, string> = {
+  device: "Cihaz",
+  media: "Makine & Reçete",
+  actions: "Gönderim",
+  layers: "Katmanlar",
+};
+const DEFAULT_SEND_PANEL_POS: Record<SendPanelId, { x: number; y: number }> = {
+  device: { x: 80, y: 80 },
+  media: { x: 120, y: 120 },
+  actions: { x: 160, y: 160 },
+  layers: { x: 240, y: 90 },
+};
+
+function isValidSendColOrder(val: unknown): val is SendColumnId[] {
+  if (!Array.isArray(val) || val.length !== 3) return false;
+  const set = new Set(val);
+  return set.size === 3 && set.has("device_send") && set.has("preview") && set.has("layers");
+}
+
+function loadSendLayout(): {
+  colOrder: SendColumnId[];
+  colHidden: { device_send: boolean; layers: boolean };
+  panelCollapsed: Record<SendPanelId, boolean>;
+} {
+  const fallback = {
+    colOrder: [...DEFAULT_SEND_COL_ORDER],
+    colHidden: { device_send: false, layers: false },
+    panelCollapsed: { device: false, media: false, actions: false, layers: false },
+  };
+  try {
+    const raw = localStorage.getItem(SEND_LAYOUT_STORAGE_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Partial<typeof fallback>;
+    return {
+      colOrder: isValidSendColOrder(parsed.colOrder) ? parsed.colOrder : fallback.colOrder,
+      colHidden: {
+        device_send: Boolean(parsed.colHidden?.device_send),
+        layers: Boolean(parsed.colHidden?.layers),
+      },
+      panelCollapsed: {
+        device: Boolean(parsed.panelCollapsed?.device),
+        media: Boolean(parsed.panelCollapsed?.media),
+        actions: Boolean(parsed.panelCollapsed?.actions),
+        layers: Boolean(parsed.panelCollapsed?.layers),
+      },
+    };
+  } catch {
+    return fallback;
+  }
+}
 
 const SIL_TOOL_OPTIONS: Array<{ id: SilhouetteToolKind; label: string }> = [
   { id: "autoblade", label: "AutoBlade (Oto)" },
@@ -261,7 +346,6 @@ export function CutCoreStudioViews() {
       setTab("cameo");
       if (printPreview) {
         setSilRegBox(printPreview.regmarkBoxMm);
-        setSilDryRun(null);
       }
       if (silMatId === "none" && Math.abs(silMediaW - 304.8) < 0.2 && Math.abs(silMediaH - 304.8) < 0.2) {
         if (workspaceMaterial.enabled) {
@@ -330,7 +414,109 @@ export function CutCoreStudioViews() {
   const [customMaterials, setCustomMaterials] = useState<CustomVinylMaterial[]>(() => loadCustomVinylMaterials());
   const [savingMatName, setSavingMatName] = useState<string | null>(null);
   const [silDisabledLayerIds, setSilDisabledLayerIds] = useState<Set<string>>(() => new Set());
-  const [silLayerQueueOpen, setSilLayerQueueOpen] = useState(true);
+  const [sendColOrder, setSendColOrder] = useState<SendColumnId[]>(() => loadSendLayout().colOrder);
+  const [sendColHidden, setSendColHidden] = useState<{ device_send: boolean; layers: boolean }>(
+    () => loadSendLayout().colHidden,
+  );
+  const [sendPanelCollapsed, setSendPanelCollapsed] = useState<Record<SendPanelId, boolean>>(
+    () => loadSendLayout().panelCollapsed,
+  );
+  const [sendPanelFloating, setSendPanelFloating] = useState<Record<SendPanelId, boolean>>({
+    device: false,
+    media: false,
+    actions: false,
+    layers: false,
+  });
+  const [sendPanelPos, setSendPanelPos] = useState<Record<SendPanelId, { x: number; y: number }>>(
+    DEFAULT_SEND_PANEL_POS,
+  );
+  const [sendPanelZ, setSendPanelZ] = useState<Record<SendPanelId, number>>({
+    device: 80,
+    media: 81,
+    actions: 82,
+    layers: 83,
+  });
+  const sendTopZRef = useRef(84);
+  const [sendLayersCompact, setSendLayersCompact] = useState(false);
+  const [sendCollapsedLayerIds, setSendCollapsedLayerIds] = useState<Set<string>>(() => new Set());
+  const [draggedSendCol, setDraggedSendCol] = useState<SendColumnId | null>(null);
+  const [dragOverSendCol, setDragOverSendCol] = useState<SendColumnId | null>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        SEND_LAYOUT_STORAGE_KEY,
+        JSON.stringify({
+          colOrder: sendColOrder,
+          colHidden: sendColHidden,
+          panelCollapsed: sendPanelCollapsed,
+        }),
+      );
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [sendColOrder, sendColHidden, sendPanelCollapsed]);
+
+  const moveSendColumn = useCallback((id: SendColumnId, dir: -1 | 1) => {
+    setSendColOrder((prev) => {
+      const idx = prev.indexOf(id);
+      const nextIdx = idx + dir;
+      if (idx < 0 || nextIdx < 0 || nextIdx >= prev.length) return prev;
+      const next = [...prev];
+      const tmp = next[idx];
+      next[idx] = next[nextIdx];
+      next[nextIdx] = tmp;
+      return next;
+    });
+  }, []);
+
+  const reorderSendColumns = useCallback((fromId: SendColumnId, toId: SendColumnId) => {
+    if (fromId === toId) return;
+    setSendColOrder((prev) => {
+      const fromIdx = prev.indexOf(fromId);
+      const toIdx = prev.indexOf(toId);
+      if (fromIdx < 0 || toIdx < 0) return prev;
+      const next = [...prev];
+      const [item] = next.splice(fromIdx, 1);
+      next.splice(toIdx, 0, item);
+      return next;
+    });
+  }, []);
+
+  const focusSendPanel = useCallback((id: SendPanelId) => {
+    sendTopZRef.current += 1;
+    const z = sendTopZRef.current;
+    setSendPanelZ((prev) => ({ ...prev, [id]: z }));
+  }, []);
+
+  const toggleSendPanelCollapse = useCallback((id: SendPanelId) => {
+    setSendPanelCollapsed((prev) => ({ ...prev, [id]: !prev[id] }));
+  }, []);
+
+  const toggleSendPanelFloat = useCallback((id: SendPanelId) => {
+    setSendPanelFloating((prev) => {
+      const nextVal = !prev[id];
+      if (nextVal) {
+        sendTopZRef.current += 1;
+        const z = sendTopZRef.current;
+        setSendPanelZ((zPrev) => ({ ...zPrev, [id]: z }));
+      }
+      return { ...prev, [id]: nextVal };
+    });
+  }, []);
+
+  const moveSendPanelPos = useCallback((id: SendPanelId, pos: { x: number; y: number }) => {
+    setSendPanelPos((prev) => ({ ...prev, [id]: pos }));
+  }, []);
+
+  const resetSendLayout = useCallback(() => {
+    setSendColOrder([...DEFAULT_SEND_COL_ORDER]);
+    setSendColHidden({ device_send: false, layers: false });
+    setSendPanelCollapsed({ device: false, media: false, actions: false, layers: false });
+    setSendPanelFloating({ device: false, media: false, actions: false, layers: false });
+    setSendLayersCompact(false);
+    setSendCollapsedLayerIds(new Set());
+  }, []);
   const [stickerBorderMm, setStickerBorderMm] = useState(2.0);
   const [stickerCutMode, setStickerCutMode] = useState<StickerCutMode>("kiss_die");
   const [stickerDieExtraMm, setStickerDieExtraMm] = useState(2.0);
@@ -422,6 +608,7 @@ export function CutCoreStudioViews() {
     createVinylHistory<VinylModalSnapshot>(40),
   );
   const [isRefreshingPrint, setIsRefreshingPrint] = useState(false);
+  const [printPreviewError, setPrintPreviewError] = useState<string | null>(null);
   const printReqIdRef = useRef(0);
   const printFgPendingRef = useRef(0);
   const printBgPendingRef = useRef(0);
@@ -491,6 +678,10 @@ export function CutCoreStudioViews() {
   const [silRegQuad, setSilRegQuad] = useState(false);
   const [silRegBox, setSilRegBox] = useState<[number, number, number, number]>([12, 12, 186, 273]);
   const [silDryRun, setSilDryRun] = useState<Awaited<ReturnType<typeof tauriApi.buildSilhouetteDryRun>> | null>(null);
+  const [silDryRunRefreshing, setSilDryRunRefreshing] = useState(false);
+  const [silDryRunError, setSilDryRunError] = useState<string | null>(null);
+  const [silPreviewOnlyLayerId, setSilPreviewOnlyLayerId] = useState<string | null>(null);
+  const silDryRunSeqRef = useRef(0);
   const [silViewMode, setSilViewMode] = useState<"visual" | "commands">("visual");
   const [silPreviewExpanded, setSilPreviewExpanded] = useState(false);
   const [silLiveProgress, setSilLiveProgress] = useState<SilhouetteJobProgress | null>(null);
@@ -764,6 +955,9 @@ export function CutCoreStudioViews() {
     printOffsetX,
     printOffsetY,
     printShapeOffsets,
+    workspaceMaterial,
+    workWidthMm,
+    workHeightMm,
     shapes,
     layers,
     isDraggingPrintShape,
@@ -1063,6 +1257,20 @@ export function CutCoreStudioViews() {
     return `${overlapCount} aktif etiket hücresi kayıt işareti yasak bölgesiyle çakışıyor.`;
   }, [labelGrid.enabled, printPreview, printLabelLayout]);
 
+  const outOfPageCount = useMemo(() => {
+    if (!printPreview) return 0;
+    const pw = printPreview.pageWidthMm;
+    const ph = printPreview.pageHeightMm;
+    let count = 0;
+    for (const item of [...printPreview.placedImages, ...printPreview.placedShapes]) {
+      const [bx, by, bw, bh] = item.boundsMm;
+      if (bx < -0.5 || by < -0.5 || bx + bw > pw + 0.5 || by + bh > ph + 0.5) {
+        count += 1;
+      }
+    }
+    return count;
+  }, [printPreview]);
+
   if (!vinylProductionModalOpen) return null;
 
   const currentTileReq = () => ({
@@ -1151,10 +1359,15 @@ export function CutCoreStudioViews() {
       if (reqId === printReqIdRef.current) {
         setPrintPreview(out);
         setSilRegBox(out.regmarkBoxMm);
+        setPrintPreviewError(null);
       }
     } catch (err) {
-      if (reqId === printReqIdRef.current && !isBg) {
-        pushToast("error", `Baskı önizleme hatası: ${errorToText(err)}`);
+      if (reqId === printReqIdRef.current) {
+        const msg = `Baskı önizleme hatası: ${errorToText(err)}`;
+        setPrintPreviewError(msg);
+        if (!isBg) {
+          pushToast("error", msg);
+        }
       }
     } finally {
       if (isBg) {
@@ -1258,7 +1471,7 @@ export function CutCoreStudioViews() {
     setSilRegQuad(snap.silRegQuad);
     setSilRegBox([...snap.silRegBox] as [number, number, number, number]);
     setSilMirror(snap.silMirror);
-    setSilDryRun(null);
+    setSilPreviewOnlyLayerId(null);
     committedPageParamsRef.current = {
       pageW: snap.pageW,
       pageH: snap.pageH,
@@ -2030,6 +2243,80 @@ export function CutCoreStudioViews() {
     };
   };
 
+  const currentSilReqRef = useRef(currentSilReq);
+  currentSilReqRef.current = currentSilReq;
+
+  const isSilSending = Boolean(silLiveProgress && !silLiveProgress.done);
+
+  useEffect(() => {
+    if (activeWorkspaceTab !== "send" || tab !== "cameo" || isSilSending) return;
+    const req = currentSilReqRef.current(silPreviewOnlyLayerId ?? undefined);
+    const hasVectors = req.shapes.some((s) => s.type !== "image");
+    if (!hasVectors) {
+      silDryRunSeqRef.current += 1;
+      setSilDryRun(null);
+      setSilDryRunError(null);
+      setSilDryRunRefreshing(false);
+      return;
+    }
+
+    setSilDryRunRefreshing(true);
+    const timer = window.setTimeout(() => {
+      const seq = ++silDryRunSeqRef.current;
+      void tauriApi
+        .buildSilhouetteDryRun(req)
+        .then((res) => {
+          if (silDryRunSeqRef.current !== seq) return;
+          setSilDryRun(res);
+          setSilDryRunError(null);
+        })
+        .catch((err) => {
+          if (silDryRunSeqRef.current !== seq) return;
+          setSilDryRunError(errorToText(err));
+        })
+        .finally(() => {
+          if (silDryRunSeqRef.current === seq) {
+            setSilDryRunRefreshing(false);
+          }
+        });
+    }, 140);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [
+    activeWorkspaceTab,
+    tab,
+    isSilSending,
+    silModelId,
+    silMatId,
+    silMediaW,
+    silMediaH,
+    silForce,
+    silSpeed,
+    silCutOrder,
+    silInteriorFirst,
+    silMirror,
+    silWeld,
+    silClosedOvercut,
+    silLineOvercut,
+    silTrackEnhance,
+    silUseRegmarks,
+    silRegQuad,
+    silRegBox,
+    markLengthMm,
+    markThicknessMm,
+    calOffsetX,
+    calOffsetY,
+    calScaleX,
+    calScaleY,
+    silDisabledLayerIds,
+    silPreviewOnlyLayerId,
+    cameoSyncedShapes,
+    shapes,
+    layers,
+  ]);
+
   const handlePlanTiling = async () => {
     if (targetVectorPaths.length === 0) {
       pushToast("warning", "Paftalama için tuvalde en az bir vektör şekil olmalıdır.");
@@ -2703,6 +2990,58 @@ export function CutCoreStudioViews() {
                 </>
               )}
             </span>
+            {activeWorkspaceTab === "send" && (() => {
+              const orderChanged = sendColOrder.some((c, i) => c !== DEFAULT_SEND_COL_ORDER[i]);
+              const anyHidden = sendColHidden.device_send || sendColHidden.layers;
+              const floatingIds = (["device", "media", "actions", "layers"] as SendPanelId[]).filter(
+                (pid) => sendPanelFloating[pid],
+              );
+              const showReset = orderChanged || anyHidden || floatingIds.length > 0;
+              if (!showReset) return null;
+              return (
+                <div className="flex items-center gap-1 overflow-x-auto min-w-0">
+                  {sendColHidden.device_send && (
+                    <button
+                      type="button"
+                      onClick={() => setSendColHidden((prev) => ({ ...prev, device_send: false }))}
+                      className="h-6 px-2 rounded-full border border-accent/40 bg-accent/10 hover:bg-accent/20 text-[10px] font-medium text-accent whitespace-nowrap shrink-0"
+                    >
+                      + Cihaz &amp; Gönderim
+                    </button>
+                  )}
+                  {sendColHidden.layers && (
+                    <button
+                      type="button"
+                      onClick={() => setSendColHidden((prev) => ({ ...prev, layers: false }))}
+                      className="h-6 px-2 rounded-full border border-accent/40 bg-accent/10 hover:bg-accent/20 text-[10px] font-medium text-accent whitespace-nowrap shrink-0"
+                    >
+                      + Katmanlar
+                    </button>
+                  )}
+                  {floatingIds.map((pid) => (
+                    <button
+                      key={pid}
+                      type="button"
+                      onClick={() => toggleSendPanelFloat(pid)}
+                      title={`${SEND_PANEL_LABELS[pid]} panelini sütuna geri sabitle`}
+                      className="h-6 px-2 rounded-full border border-border bg-bg hover:border-accent text-[10px] font-medium text-text flex items-center gap-1 whitespace-nowrap shrink-0"
+                    >
+                      <Pin className="w-2.5 h-2.5 text-accent" />
+                      {SEND_PANEL_LABELS[pid]}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={resetSendLayout}
+                    title="Gönderim ekranı düzenini sıfırla"
+                    className="h-6 px-2 rounded-full border border-border bg-bg hover:border-accent text-[10px] text-muted hover:text-text flex items-center gap-1 whitespace-nowrap shrink-0"
+                  >
+                    <RotateCcw className="w-2.5 h-2.5" />
+                    Düzeni Sıfırla
+                  </button>
+                </div>
+              );
+            })()}
             {activeWorkspaceTab === "craft" && (
               <div className="flex rounded overflow-hidden border border-border bg-bg text-[11px] overflow-x-auto">
                 <button
@@ -3724,7 +4063,7 @@ export function CutCoreStudioViews() {
                       setSilRegQuad(nextRegQuad);
                       setSilRegBox(printPreview.regmarkBoxMm);
                       setSilMirror(false);
-                      setSilDryRun(null);
+                      setSilPreviewOnlyLayerId(null);
                       setTab("cameo");
                       setActiveWorkspaceTab("send");
                       pushToast("success", "Baskı yerleşimi ve kayıt işaretleri Kesiciye Gönder sekmesine aktarıldı.");
@@ -3815,6 +4154,11 @@ export function CutCoreStudioViews() {
               </div>
             </div>
             <div className="flex-1 bg-bg p-3.5 flex flex-col gap-2 min-w-0 min-h-0">
+              {printPreviewError && (
+                <div className="shrink-0 rounded-md border border-rose-500/50 bg-rose-500/10 px-3 py-1.5 text-[11px] text-rose-700 font-medium">
+                  {printPreviewError}
+                </div>
+              )}
               {!printPreview ? (
                 <div className="flex-1 flex items-center justify-center text-xs text-muted text-center px-6">
                   Kayıt işaretli, taşma paylı (bleed) ve sürüklenebilir Print &amp; Cut baskı sayfasını
@@ -3822,6 +4166,29 @@ export function CutCoreStudioViews() {
                 </div>
               ) : (
                 <>
+                  {outOfPageCount > 0 && (
+                    <div className="shrink-0 rounded-md border border-amber-500/60 bg-amber-500/10 px-3 py-1.5 flex items-center justify-between gap-2 text-[11px] text-amber-800">
+                      <span>
+                        <strong>{outOfPageCount} nesne</strong> {printPreview.pageWidthMm.toFixed(0)}×{printPreview.pageHeightMm.toFixed(0)} mm baskı sayfasının dışına taşıyor (tasarım konumu 1:1 korundu).
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPlacementMode("center");
+                          setPrintOffsetX(0);
+                          setPrintOffsetY(0);
+                          void refreshPrintCut({
+                            placementMode: "center",
+                            offsetXMm: 0,
+                            offsetYMm: 0,
+                          });
+                        }}
+                        className="h-6 px-2.5 rounded border border-amber-600/60 bg-amber-500/20 hover:bg-amber-500/30 font-semibold text-amber-900 shrink-0"
+                      >
+                        Sayfaya Ortala
+                      </button>
+                    </div>
+                  )}
                   <div className="flex items-center justify-between gap-2 shrink-0">
                     <div className="flex items-center gap-2 min-w-0">
                       <div className="text-[11px] font-mono text-muted truncate">
@@ -4113,15 +4480,20 @@ export function CutCoreStudioViews() {
                                   </pattern>
                                 </defs>
                               )}
-                              {ps.bleedPaths.map((bp, bi) => (
-                                <path
-                                  key={`bl-${bi}`}
-                                  d={bp.points.map(([x, y], pi) => `${pi === 0 ? "M" : "L"}${x.toFixed(2)},${y.toFixed(2)}`).join(" ") + " Z"}
-                                  fill={ps.color}
-                                  fillOpacity={0.75}
-                                  stroke="none"
-                                />
-                              ))}
+                              {hasVisualFill &&
+                                ps.bleedPaths.map((bp, bi) => (
+                                  <path
+                                    key={`bl-${bi}`}
+                                    d={bp.points.map(([x, y], pi) => `${pi === 0 ? "M" : "L"}${x.toFixed(2)},${y.toFixed(2)}`).join(" ") + " Z"}
+                                    fill={
+                                      fillStyle?.kind === "solid"
+                                        ? fillStyle.colorHex || ps.color
+                                        : ps.color
+                                    }
+                                    fillOpacity={0.75}
+                                    stroke="none"
+                                  />
+                                ))}
                               {hasVisualFill && closedPathD && (
                                 <path
                                   d={closedPathD}
@@ -4143,12 +4515,11 @@ export function CutCoreStudioViews() {
                                 <path
                                   key={`pt-${i}`}
                                   d={sp.points.map(([x, y], pi) => `${pi === 0 ? "M" : "L"}${x.toFixed(2)},${y.toFixed(2)}`).join(" ") + (sp.closed ? " Z" : "")}
-                                  fill={sp.closed && !hasImgs && !hasVisualFill ? ps.color : "none"}
-                                  fillOpacity={sp.closed && !hasImgs && !hasVisualFill ? 0.92 : undefined}
-                                  stroke={hasImgs || hasVisualFill ? ps.color : sp.closed ? "#111827" : ps.color}
-                                  strokeOpacity={(hasImgs || hasVisualFill) && hideCutLinesOnPrint ? 0.55 : 1}
-                                  strokeWidth={hasImgs ? 1.15 : sp.closed ? 0.35 : 0.9}
-                                  strokeDasharray={(hasImgs || hasVisualFill) && hideCutLinesOnPrint ? "4 2" : undefined}
+                                  fill="none"
+                                  stroke={resolvePrintPreviewStroke(ps.color, ps.layerId, layers)}
+                                  strokeOpacity={hideCutLinesOnPrint ? 0.8 : 1}
+                                  strokeWidth={hasImgs ? 1.2 : 1.1}
+                                  strokeDasharray={hideCutLinesOnPrint ? "4 2" : undefined}
                                   vectorEffect="non-scaling-stroke"
                                 />
                               ))}
@@ -4422,1190 +4793,1590 @@ export function CutCoreStudioViews() {
           </div>
         )}
 
-        {tab === "cameo" && (
-          <div className="flex-1 flex min-h-0">
-            <div className="w-80 border-r border-border p-3.5 space-y-2.5 text-xs overflow-y-auto shrink-0">
-              <label className="block space-y-1">
-                <span className="text-[10px] text-muted">Kesici Modeli</span>
-                <select
-                  value={silModelId}
-                  onChange={(e) => {
-                    setSilModelId(e.target.value);
-                    setSilDryRun(null);
-                  }}
-                  className="w-full h-7 rounded bg-bg border border-border px-2 text-text"
+        {tab === "cameo" && (() => {
+          const activeShapes = cameoSyncedShapes ?? shapes;
+          const layerCounts = new Map<string, number>();
+          for (const sh of activeShapes) {
+            if (sh.type === "image") continue;
+            layerCounts.set(sh.layerId, (layerCounts.get(sh.layerId) ?? 0) + 1);
+          }
+          const queueLayers = layers.filter((l) => !l.isToolLayer && layerCounts.has(l.id));
+          const enabledLayers = queueLayers.filter((l) => !silDisabledLayerIds.has(l.id));
+          const totalActiveShapes = enabledLayers.reduce(
+            (acc, l) => acc + (layerCounts.get(l.id) ?? 0),
+            0,
+          );
+          const allEnabled = queueLayers.length > 0 && enabledLayers.length === queueLayers.length;
+          const allLayersCollapsed =
+            queueLayers.length > 0 && queueLayers.every((l) => sendCollapsedLayerIds.has(l.id));
+          const dryRunOpsByLayer = new Map(
+            (silDryRun?.operations ?? []).map((op) => [op.layerId, op]),
+          );
+
+          const makeColDragProps = (colId: SendColumnId) => ({
+            onDragOver: (e: React.DragEvent<HTMLDivElement>) => {
+              if (!draggedSendCol || draggedSendCol === colId) return;
+              e.preventDefault();
+              e.dataTransfer.dropEffect = "move";
+              if (dragOverSendCol !== colId) setDragOverSendCol(colId);
+            },
+            onDragLeave: (e: React.DragEvent<HTMLDivElement>) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                setDragOverSendCol((prev) => (prev === colId ? null : prev));
+              }
+            },
+            onDrop: (e: React.DragEvent<HTMLDivElement>) => {
+              e.preventDefault();
+              const from = draggedSendCol;
+              setDraggedSendCol(null);
+              setDragOverSendCol(null);
+              if (from && from !== colId) reorderSendColumns(from, colId);
+            },
+          });
+
+          const makeHeaderDragProps = (colId: SendColumnId) => ({
+            draggable: true,
+            onDragStart: (e: React.DragEvent<HTMLDivElement>) => {
+              if ((e.target as HTMLElement).closest("button,input,select,label")) {
+                e.preventDefault();
+                return;
+              }
+              setDraggedSendCol(colId);
+              e.dataTransfer.effectAllowed = "move";
+              e.dataTransfer.setData("text/plain", colId);
+            },
+            onDragEnd: () => {
+              setDraggedSendCol(null);
+              setDragOverSendCol(null);
+            },
+          });
+
+          const renderColMoveButtons = (colId: SendColumnId) => {
+            const colIdx = sendColOrder.indexOf(colId);
+            return (
+              <div className="flex items-center gap-0.5 shrink-0">
+                <button
+                  type="button"
+                  disabled={colIdx <= 0}
+                  onClick={() => moveSendColumn(colId, -1)}
+                  title="Sütunu sola taşı"
+                  className="h-5 w-5 rounded border border-transparent hover:border-border hover:bg-panel flex items-center justify-center text-muted hover:text-text disabled:opacity-30 disabled:hover:border-transparent"
                 >
-                  {(silhouetteModels.length > 0
-                    ? silhouetteModels
-                    : [{ id: "silhouette-cameo-5-alpha", name: "Silhouette CAMEO 5 Alpha" }]
-                  ).map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.name}
+                  <ArrowLeft className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  disabled={colIdx < 0 || colIdx >= sendColOrder.length - 1}
+                  onClick={() => moveSendColumn(colId, 1)}
+                  title="Sütunu sağa taşı"
+                  className="h-5 w-5 rounded border border-transparent hover:border-border hover:bg-panel flex items-center justify-center text-muted hover:text-text disabled:opacity-30 disabled:hover:border-transparent"
+                >
+                  <ArrowRight className="w-3 h-3" />
+                </button>
+              </div>
+            );
+          };
+
+          const renderDeviceCard = () => (
+            <DockablePanelCard
+              key="send-device"
+              id="device"
+              title="Cihaz Bağlantısı & Teşhis"
+              icon={<Plug className="w-3.5 h-3.5 text-emerald-600" />}
+              badge={
+                silStatus
+                  ? silStatus.statusCode === "0"
+                    ? "Hazır"
+                    : silStatus.statusLabel
+                  : null
+              }
+              cardClass="border-border bg-panel"
+              floatWidthClass="w-[330px]"
+              dockTooltip="Sütuna geri sabitle"
+              collapsed={sendPanelCollapsed.device}
+              onToggleCollapse={() => toggleSendPanelCollapse("device")}
+              floating={sendPanelFloating.device}
+              onToggleFloat={() => toggleSendPanelFloat("device")}
+              position={sendPanelPos.device}
+              onMovePosition={(pos) => moveSendPanelPos("device", pos)}
+              zIndex={sendPanelZ.device}
+              onFocusFloat={() => focusSendPanel("device")}
+              headerRight={
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    setBusy(true);
+                    void tauriApi
+                      .discoverSilhouetteCutters()
+                      .then((list) => {
+                        setCutters(list);
+                        pushToast("info", `${list.length} hedef listelendi.`);
+                      })
+                      .catch((err) => pushToast("error", errorToText(err)))
+                      .finally(() => setBusy(false));
+                  }}
+                  title="Bağlı kesicileri tara"
+                  className="h-5 px-1.5 rounded border border-border bg-bg hover:border-purple-500/60 text-[10px] flex items-center gap-1 text-text disabled:opacity-40"
+                >
+                  <RefreshCw className="w-2.5 h-2.5" />
+                  Tara
+                </button>
+              }
+            >
+              <div className="space-y-2 text-xs">
+                <select
+                  value={silEndpoint}
+                  onChange={(e) => setSilEndpoint(e.target.value)}
+                  className="w-full h-7 rounded bg-bg border border-border px-2 text-text font-mono text-[11px]"
+                >
+                  {cutters.map((c) => (
+                    <option key={c.id} value={c.endpoint}>
+                      {c.name} [{c.transportKind.toUpperCase()}]
                     </option>
                   ))}
                 </select>
-              </label>
-
-              <div className="grid grid-cols-2 gap-2">
-                <label className="space-y-1">
-                  <span className="text-[10px] text-muted">Mat / Besleme</span>
-                  <select
-                    value={silMatId}
-                    onChange={(e) => {
-                      const next = e.target.value;
-                      setSilMatId(next);
-                      const d = MAT_DIMS[next];
-                      if (d) {
-                        setSilMediaW(d[0]);
-                        setSilMediaH(d[1]);
-                      } else if (next === "none") {
-                        if ((cameoSyncedShapes || silUseRegmarks) && printPreview) {
-                          setSilMediaW(printPreview.pageWidthMm);
-                          setSilMediaH(printPreview.pageHeightMm);
-                        } else if (workspaceMaterial.enabled) {
-                          const mb = resolveMaterialBoundsMm(workspaceMaterial, workWidthMm, workHeightMm);
-                          setSilMediaW(Math.round(mb.width * 10) / 10);
-                          setSilMediaH(Math.round(mb.height * 10) / 10);
-                        } else {
-                          setSilMediaW(pageW);
-                          setSilMediaH(pageH);
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    setBusy(true);
+                    void tauriApi
+                      .querySilhouetteCutter(silEndpoint)
+                      .then((st) => {
+                        setSilStatus(st);
+                        pushToast("success", `${st.firmware} — ${st.statusLabel}`);
+                      })
+                      .catch((err) => pushToast("error", `Sorgu hatası: ${errorToText(err)}`))
+                      .finally(() => setBusy(false));
+                  }}
+                  className="w-full h-7 px-3 rounded border border-accent/50 bg-accent/10 hover:bg-accent/20 text-accent font-medium text-[11px] disabled:opacity-40"
+                >
+                  Cihazı Sorgula (Hareketsiz)
+                </button>
+                {silStatus && (
+                  <div className="grid grid-cols-2 gap-1.5 pt-0.5 text-[10px] font-mono">
+                    <div className="p-1.5 rounded bg-bg border border-border">
+                      <div className="text-muted font-sans">Firmware</div>
+                      <div className="text-text truncate">{silStatus.firmware}</div>
+                    </div>
+                    <div className="p-1.5 rounded bg-bg border border-border">
+                      <div className="text-muted font-sans">Durum</div>
+                      <div
+                        className={
+                          silStatus.statusCode === "0"
+                            ? "text-emerald-600 font-semibold truncate"
+                            : "text-amber-600 font-semibold truncate"
                         }
-                      }
-                      setSilDryRun(null);
+                      >
+                        {silStatus.statusLabel}
+                      </div>
+                    </div>
+                    <div className="p-1.5 rounded bg-bg border border-border">
+                      <div className="text-muted font-sans">Yuva 1</div>
+                      <div className="text-text truncate">{silStatus.holder1Label}</div>
+                    </div>
+                    <div className="p-1.5 rounded bg-bg border border-border">
+                      <div className="text-muted font-sans">Yuva 2</div>
+                      <div className="text-text truncate">{silStatus.holder2Label}</div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </DockablePanelCard>
+          );
+
+          const renderMediaCard = () => (
+            <DockablePanelCard
+              key="send-media"
+              id="media"
+              title="Makine, Mat & Reçete"
+              icon={<SlidersHorizontal className="w-3.5 h-3.5 text-purple-600" />}
+              cardClass="border-border bg-panel"
+              floatWidthClass="w-[330px]"
+              dockTooltip="Sütuna geri sabitle"
+              collapsed={sendPanelCollapsed.media}
+              onToggleCollapse={() => toggleSendPanelCollapse("media")}
+              floating={sendPanelFloating.media}
+              onToggleFloat={() => toggleSendPanelFloat("media")}
+              position={sendPanelPos.media}
+              onMovePosition={(pos) => moveSendPanelPos("media", pos)}
+              zIndex={sendPanelZ.media}
+              onFocusFloat={() => focusSendPanel("media")}
+            >
+              <div className="space-y-2.5 text-xs">
+                <label className="block space-y-1">
+                  <span className="text-[10px] text-muted">Kesici Modeli</span>
+                  <select
+                    value={silModelId}
+                    onChange={(e) => {
+                      setSilModelId(e.target.value);
                     }}
                     className="w-full h-7 rounded bg-bg border border-border px-2 text-text"
                   >
-                    {(activeSilModel?.mats ?? ["none", "12x12", "12x24", "es_mat"]).map((mid) => (
-                      <option key={mid} value={mid}>
-                        {MAT_LABELS[mid] ?? mid}
+                    {(silhouetteModels.length > 0
+                      ? silhouetteModels
+                      : [{ id: "silhouette-cameo-5-alpha", name: "Silhouette CAMEO 5 Alpha" }]
+                    ).map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.name}
                       </option>
                     ))}
                   </select>
                 </label>
-                <label className="space-y-1">
-                  <span className="text-[10px] text-muted">Kesim Sırası</span>
-                  <select
-                    value={silCutOrder}
-                    onChange={(e) => {
-                      setSilCutOrder(e.target.value as "roller" | "speed" | "none");
-                      setSilDryRun(null);
-                    }}
-                    className="w-full h-7 rounded bg-bg border border-border px-2 text-text"
-                  >
-                    <option value="roller">Rulo Azalt (Önerilen)</option>
-                    <option value="speed">Hız (En Yakın)</option>
-                    <option value="none">Belge Sırası</option>
-                  </select>
-                </label>
-              </div>
 
-              <div className="grid grid-cols-2 gap-2">
-                <label className="space-y-1">
-                  <span className="text-[10px] text-muted">Medya G (mm)</span>
-                  <NumericInput min={20} max={610} step={0.1} value={silMediaW} onChange={(v) => { setSilMediaW(v); setSilDryRun(null); }} className="w-full h-7 rounded bg-bg border border-border px-2 font-mono text-text" />
-                </label>
-                <label className="space-y-1">
-                  <span className="text-[10px] text-muted">Medya Y (mm)</span>
-                  <NumericInput min={20} max={3000} step={0.1} value={silMediaH} onChange={(v) => { setSilMediaH(v); setSilDryRun(null); }} className="w-full h-7 rounded bg-bg border border-border px-2 font-mono text-text" />
-                </label>
-              </div>
-              <div className="flex flex-wrap gap-1">
-                {[
-                  { label: "A4", w: 210, h: 297 },
-                  { label: "A3", w: 297, h: 420 },
-                  { label: "Letter", w: 215.9, h: 279.4 },
-                ].map((sz) => (
-                  <button
-                    key={sz.label}
-                    type="button"
-                    onClick={() => {
-                      setSilMediaW(sz.w);
-                      setSilMediaH(sz.h);
-                      setSilDryRun(null);
-                    }}
-                    className="h-5 px-2 rounded border border-border bg-bg hover:border-accent text-[9.5px] text-muted hover:text-text"
-                  >
-                    {sz.label}
-                  </button>
-                ))}
-                {workspaceMaterial.enabled && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const mb = resolveMaterialBoundsMm(workspaceMaterial, workWidthMm, workHeightMm);
-                      setSilMediaW(Math.round(mb.width * 10) / 10);
-                      setSilMediaH(Math.round(mb.height * 10) / 10);
-                      setSilDryRun(null);
-                    }}
-                    className="h-5 px-2 rounded border border-accent/40 bg-accent/10 hover:bg-accent/20 text-[9.5px] text-accent font-medium"
-                  >
-                    Malzeme
-                  </button>
-                )}
-              </div>
-              {silUseRegmarks &&
-                silMatId === "none" &&
-                silMediaH - (silRegBox[1] + silRegBox[3]) < 50 && (
-                  <div className="p-2 rounded border border-red-500/50 bg-red-500/10 text-[10px] text-red-700 leading-snug">
-                    <strong>Kağıt rulodan kaçabilir:</strong> Alt kayıt işareti kağıt alt kenarına{" "}
-                    <span className="font-mono font-semibold">
-                      {Math.max(0, silMediaH - (silRegBox[1] + silRegBox[3])).toFixed(1)} mm
-                    </span>{" "}
-                    mesafede (&lt; 50 mm). Kesim matı (12×12) kullanın veya Print &amp; Cut ekranında{" "}
-                    <strong>Alt İşaret ≥ 55 mm / Kompakt İşaretler</strong> seçip yeniden yazdırın.
-                  </div>
-                )}
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="space-y-1">
+                    <span className="text-[10px] text-muted">Mat / Besleme</span>
+                    <select
+                      value={silMatId}
+                      onChange={(e) => {
+                        const next = e.target.value;
+                        setSilMatId(next);
+                        const d = MAT_DIMS[next];
+                        if (d) {
+                          setSilMediaW(d[0]);
+                          setSilMediaH(d[1]);
+                        } else if (next === "none") {
+                          if ((cameoSyncedShapes || silUseRegmarks) && printPreview) {
+                            setSilMediaW(printPreview.pageWidthMm);
+                            setSilMediaH(printPreview.pageHeightMm);
+                          } else if (workspaceMaterial.enabled) {
+                            const mb = resolveMaterialBoundsMm(workspaceMaterial, workWidthMm, workHeightMm);
+                            setSilMediaW(Math.round(mb.width * 10) / 10);
+                            setSilMediaH(Math.round(mb.height * 10) / 10);
+                          } else {
+                            setSilMediaW(pageW);
+                            setSilMediaH(pageH);
+                          }
+                        }
+                      }}
+                      className="w-full h-7 rounded bg-bg border border-border px-2 text-text"
+                    >
+                      {(activeSilModel?.mats ?? ["none", "12x12", "12x24", "es_mat"]).map((mid) => (
+                        <option key={mid} value={mid}>
+                          {MAT_LABELS[mid] ?? mid}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-[10px] text-muted">Kesim Sırası</span>
+                    <select
+                      value={silCutOrder}
+                      onChange={(e) => {
+                        setSilCutOrder(e.target.value as "roller" | "speed" | "none");
+                      }}
+                      className="w-full h-7 rounded bg-bg border border-border px-2 text-text"
+                    >
+                      <option value="roller">Rulo Azalt (Önerilen)</option>
+                      <option value="speed">Hız (En Yakın)</option>
+                      <option value="none">Belge Sırası</option>
+                    </select>
+                  </label>
+                </div>
 
-              <div className="space-y-1 pt-1 border-t border-border/60">
-                <div className="flex items-center justify-between">
-                  <span className="text-[10px] text-muted">Hazır Medya Reçetesi</span>
-                  <div className="flex items-center gap-1.5">
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="space-y-1">
+                    <span className="text-[10px] text-muted">Medya G (mm)</span>
+                    <NumericInput min={20} max={610} step={0.1} value={silMediaW} onChange={(v) => { setSilMediaW(v); }} className="w-full h-7 rounded bg-bg border border-border px-2 font-mono text-text" />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-[10px] text-muted">Medya Y (mm)</span>
+                    <NumericInput min={20} max={3000} step={0.1} value={silMediaH} onChange={(v) => { setSilMediaH(v); }} className="w-full h-7 rounded bg-bg border border-border px-2 font-mono text-text" />
+                  </label>
+                </div>
+
+                <div className="flex flex-wrap gap-1">
+                  {[
+                    { label: "A4", w: 210, h: 297 },
+                    { label: "A3", w: 297, h: 420 },
+                    { label: "Letter", w: 215.9, h: 279.4 },
+                  ].map((sz) => (
+                    <button
+                      key={sz.label}
+                      type="button"
+                      onClick={() => {
+                        setSilMediaW(sz.w);
+                        setSilMediaH(sz.h);
+                      }}
+                      className="h-5 px-2 rounded border border-border bg-bg hover:border-accent text-[9.5px] text-muted hover:text-text"
+                    >
+                      {sz.label}
+                    </button>
+                  ))}
+                  {workspaceMaterial.enabled && (
                     <button
                       type="button"
-                      onClick={() => setSavingMatName(savingMatName === null ? "" : null)}
-                      title="Mevcut kuvvet/hız/overcut ayarını özel reçete olarak kaydet"
-                      className="text-[9px] text-accent hover:underline flex items-center gap-0.5"
+                      onClick={() => {
+                        const mb = resolveMaterialBoundsMm(workspaceMaterial, workWidthMm, workHeightMm);
+                        setSilMediaW(Math.round(mb.width * 10) / 10);
+                        setSilMediaH(Math.round(mb.height * 10) / 10);
+                      }}
+                      className="h-5 px-2 rounded border border-accent/40 bg-accent/10 hover:bg-accent/20 text-[9.5px] text-accent font-medium"
                     >
-                      <Save className="w-2.5 h-2.5" />
-                      Kaydet
+                      Malzeme
                     </button>
-                    {customMaterials.some((m) => m.id === selectedPresetId) && (
+                  )}
+                </div>
+
+                {silUseRegmarks &&
+                  silMatId === "none" &&
+                  silMediaH - (silRegBox[1] + silRegBox[3]) < 50 && (
+                    <div className="p-2 rounded border border-red-500/50 bg-red-500/10 text-[10px] text-red-700 leading-snug">
+                      <strong>Kağıt rulodan kaçabilir:</strong> Alt kayıt işareti kağıt alt kenarına{" "}
+                      <span className="font-mono font-semibold">
+                        {Math.max(0, silMediaH - (silRegBox[1] + silRegBox[3])).toFixed(1)} mm
+                      </span>{" "}
+                      mesafede (&lt; 50 mm). Kesim matı (12×12) kullanın veya Print &amp; Cut ekranında{" "}
+                      <strong>Alt İşaret ≥ 55 mm / Kompakt İşaretler</strong> seçip yeniden yazdırın.
+                    </div>
+                  )}
+
+                <div className="space-y-1 pt-1 border-t border-border/60">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[10px] text-muted">Hazır Medya Reçetesi</span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setSavingMatName(savingMatName === null ? "" : null)}
+                        title="Mevcut kuvvet/hız/overcut ayarını özel reçete olarak kaydet"
+                        className="text-[9px] text-accent hover:underline flex items-center gap-0.5"
+                      >
+                        <Save className="w-2.5 h-2.5" />
+                        Kaydet
+                      </button>
+                      {customMaterials.some((m) => m.id === selectedPresetId) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const next = deleteCustomVinylMaterial(customMaterials, selectedPresetId);
+                            setCustomMaterials(next);
+                            saveCustomVinylMaterials(next);
+                            setSelectedPresetId("");
+                            pushToast("info", "Özel medya reçetesi silindi.");
+                          }}
+                          title="Seçili özel reçeteyi sil"
+                          className="text-[9px] text-danger hover:underline"
+                        >
+                          <Trash2 className="w-2.5 h-2.5" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={customMaterials.length === 0}
+                        onClick={async () => {
+                          const fp = await save({
+                            title: "Özel Vinil Reçetelerini Dışa Aktar",
+                            defaultPath: "lightcore_vinil_receteleri.json",
+                            filters: [{ name: "JSON", extensions: ["json"] }],
+                          });
+                          if (!fp) return;
+                          try {
+                            await tauriApi.saveTextFile(fp, JSON.stringify(customMaterials, null, 2));
+                            pushToast("success", `${customMaterials.length} reçete dışa aktarıldı.`);
+                          } catch (err) {
+                            pushToast("error", errorToText(err));
+                          }
+                        }}
+                        title="Özel reçeteleri JSON olarak dışa aktar"
+                        className="text-[9px] text-muted hover:text-text disabled:opacity-40"
+                      >
+                        <Download className="w-2.5 h-2.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const selected = await open({
+                            title: "Özel Vinil Reçetelerini İçe Aktar",
+                            multiple: false,
+                            filters: [{ name: "JSON", extensions: ["json"] }],
+                          });
+                          if (typeof selected !== "string") return;
+                          try {
+                            const text = await tauriApi.readTextFile(selected);
+                            const res = mergeImportedVinylMaterialsJson(customMaterials, text);
+                            setCustomMaterials(res.list);
+                            saveCustomVinylMaterials(res.list);
+                            pushToast("success", `Reçeteler birleştirildi (+${res.addedCount} yeni).`);
+                          } catch (err) {
+                            pushToast("error", errorToText(err));
+                          }
+                        }}
+                        title="JSON dosyasından özel reçete içe aktar"
+                        className="text-[9px] text-muted hover:text-text"
+                      >
+                        <Upload className="w-2.5 h-2.5" />
+                      </button>
+                    </div>
+                  </div>
+                  <select
+                    value={selectedPresetId}
+                    onChange={(e) => {
+                      const pid = e.target.value;
+                      setSelectedPresetId(pid);
+                      const pr = mediaPresets.find((p) => p.id === pid);
+                      const cm = customMaterials.find((m) => m.id === pid);
+                      if (pr) {
+                        setSilForce(pr.force);
+                        setSilSpeed(pr.speed);
+                        setSilClosedOvercut(pr.closedOvercutMm);
+                        setSilLineOvercut(pr.lineOvercutMm);
+                        setSilMirror(pr.mirrorRecommended);
+                        setSilTrackEnhance(pr.trackEnhancing);
+                        setSilMatId(pr.matRecommended);
+                        const d = MAT_DIMS[pr.matRecommended];
+                        if (d) {
+                          setSilMediaW(d[0]);
+                          setSilMediaH(d[1]);
+                        }
+                        pushToast("info", `Reçete yüklendi: ${pr.name} — ${pr.notes}`);
+                      } else if (cm) {
+                        setSilForce(cm.force);
+                        setSilSpeed(cm.speed);
+                        setSilClosedOvercut(cm.closedOvercutMm);
+                        setSilLineOvercut(cm.lineOvercutMm);
+                        setSilMirror(cm.mirrorRecommended);
+                        setSilTrackEnhance(cm.trackEnhancing);
+                        setSilMatId(cm.matRecommended);
+                        const d = MAT_DIMS[cm.matRecommended];
+                        if (d) {
+                          setSilMediaW(d[0]);
+                          setSilMediaH(d[1]);
+                        }
+                        pushToast("info", `Özel reçete yüklendi: ${cm.name}`);
+                      }
+                    }}
+                    className="w-full h-7 rounded bg-bg border border-purple-500/40 px-2 text-text"
+                  >
+                    <option value="">Reçete Seç (Kağıt / Vinil / HTV / Karton / Kalem)…</option>
+                    {groupedMediaPresets.map(([category, items]) => (
+                      <optgroup key={category} label={category}>
+                        {items.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name} (F{p.force}/S{p.speed})
+                          </option>
+                        ))}
+                      </optgroup>
+                    ))}
+                    {customMaterials.length > 0 && (
+                      <optgroup label="Özel Reçetelerim">
+                        {customMaterials.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            ★ {m.name} (F{m.force}/S{m.speed})
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                  </select>
+                  {savingMatName !== null && (
+                    <div className="flex gap-1 pt-0.5">
+                      <input
+                        type="text"
+                        value={savingMatName}
+                        onChange={(e) => setSavingMatName(e.target.value)}
+                        placeholder="Reçete adı (ör. Oracal 651)"
+                        className="flex-1 min-w-0 h-6 rounded bg-bg border border-border px-1.5 text-[10px] text-text"
+                      />
                       <button
                         type="button"
                         onClick={() => {
-                          const next = deleteCustomVinylMaterial(customMaterials, selectedPresetId);
+                          const name = savingMatName.trim();
+                          if (!name) return;
+                          const entry: CustomVinylMaterial = {
+                            id: `cmat-${Date.now()}`,
+                            name,
+                            force: silForce,
+                            speed: silSpeed,
+                            passes: 1,
+                            closedOvercutMm: silClosedOvercut,
+                            lineOvercutMm: silLineOvercut,
+                            mirrorRecommended: silMirror,
+                            trackEnhancing: silTrackEnhance,
+                            matRecommended: silMatId,
+                            notes: "",
+                          };
+                          const next = upsertCustomVinylMaterial(customMaterials, entry);
                           setCustomMaterials(next);
                           saveCustomVinylMaterials(next);
-                          setSelectedPresetId("");
-                          pushToast("info", "Özel medya reçetesi silindi.");
+                          setSelectedPresetId(
+                            next.find((m) => m.name.toLowerCase() === name.toLowerCase())?.id ?? entry.id,
+                          );
+                          setSavingMatName(null);
+                          pushToast("success", `Özel reçete kaydedildi: ${name}`);
                         }}
-                        title="Seçili özel reçeteyi sil"
-                        className="text-[9px] text-danger hover:underline"
+                        className="h-6 px-2 rounded bg-accent text-white text-[10px]"
                       >
-                        <Trash2 className="w-2.5 h-2.5" />
+                        Ekle
                       </button>
-                    )}
-                    <button
-                      type="button"
-                      disabled={customMaterials.length === 0}
-                      onClick={async () => {
-                        const fp = await save({
-                          title: "Özel Vinil Reçetelerini Dışa Aktar",
-                          defaultPath: "lightcore_vinil_receteleri.json",
-                          filters: [{ name: "JSON", extensions: ["json"] }],
-                        });
-                        if (!fp) return;
-                        try {
-                          await tauriApi.saveTextFile(fp, JSON.stringify(customMaterials, null, 2));
-                          pushToast("success", `${customMaterials.length} reçete dışa aktarıldı.`);
-                        } catch (err) {
-                          pushToast("error", errorToText(err));
-                        }
-                      }}
-                      title="Özel reçeteleri JSON olarak dışa aktar"
-                      className="text-[9px] text-muted hover:text-text disabled:opacity-40"
-                    >
-                      <Download className="w-2.5 h-2.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        const selected = await open({
-                          title: "Özel Vinil Reçetelerini İçe Aktar",
-                          multiple: false,
-                          filters: [{ name: "JSON", extensions: ["json"] }],
-                        });
-                        if (typeof selected !== "string") return;
-                        try {
-                          const text = await tauriApi.readTextFile(selected);
-                          const res = mergeImportedVinylMaterialsJson(customMaterials, text);
-                          setCustomMaterials(res.list);
-                          saveCustomVinylMaterials(res.list);
-                          pushToast("success", `Reçeteler birleştirildi (+${res.addedCount} yeni).`);
-                        } catch (err) {
-                          pushToast("error", errorToText(err));
-                        }
-                      }}
-                      title="JSON dosyasından özel reçete içe aktar"
-                      className="text-[9px] text-muted hover:text-text"
-                    >
-                      <Upload className="w-2.5 h-2.5" />
-                    </button>
-                  </div>
-                </div>
-                <select
-                  value={selectedPresetId}
-                  onChange={(e) => {
-                    const pid = e.target.value;
-                    setSelectedPresetId(pid);
-                    const pr = mediaPresets.find((p) => p.id === pid);
-                    const cm = customMaterials.find((m) => m.id === pid);
-                    if (pr) {
-                      setSilForce(pr.force);
-                      setSilSpeed(pr.speed);
-                      setSilClosedOvercut(pr.closedOvercutMm);
-                      setSilLineOvercut(pr.lineOvercutMm);
-                      setSilMirror(pr.mirrorRecommended);
-                      setSilTrackEnhance(pr.trackEnhancing);
-                      setSilMatId(pr.matRecommended);
-                      const d = MAT_DIMS[pr.matRecommended];
-                      if (d) {
-                        setSilMediaW(d[0]);
-                        setSilMediaH(d[1]);
-                      }
-                      setSilDryRun(null);
-                      pushToast("info", `Reçete yüklendi: ${pr.name} — ${pr.notes}`);
-                    } else if (cm) {
-                      setSilForce(cm.force);
-                      setSilSpeed(cm.speed);
-                      setSilClosedOvercut(cm.closedOvercutMm);
-                      setSilLineOvercut(cm.lineOvercutMm);
-                      setSilMirror(cm.mirrorRecommended);
-                      setSilTrackEnhance(cm.trackEnhancing);
-                      setSilMatId(cm.matRecommended);
-                      const d = MAT_DIMS[cm.matRecommended];
-                      if (d) {
-                        setSilMediaW(d[0]);
-                        setSilMediaH(d[1]);
-                      }
-                      setSilDryRun(null);
-                      pushToast("info", `Özel reçete yüklendi: ${cm.name}`);
-                    }
-                  }}
-                  className="w-full h-7 rounded bg-bg border border-purple-500/40 px-2 text-text"
-                >
-                  <option value="">Reçete Seç (Kağıt / Vinil / HTV / Karton / Kalem)…</option>
-                  {groupedMediaPresets.map(([category, items]) => (
-                    <optgroup key={category} label={category}>
-                      {items.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name} (F{p.force}/S{p.speed})
-                        </option>
-                      ))}
-                    </optgroup>
-                  ))}
-                  {customMaterials.length > 0 && (
-                    <optgroup label="Özel Reçetelerim">
-                      {customMaterials.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          ★ {m.name} (F{m.force}/S{m.speed})
-                        </option>
-                      ))}
-                    </optgroup>
+                    </div>
                   )}
-                </select>
-                {savingMatName !== null && (
-                  <div className="flex gap-1 pt-0.5">
-                    <input
-                      type="text"
-                      value={savingMatName}
-                      onChange={(e) => setSavingMatName(e.target.value)}
-                      placeholder="Reçete adı (ör. Oracal 651)"
-                      className="flex-1 min-w-0 h-6 rounded bg-bg border border-border px-1.5 text-[10px] text-text"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const name = savingMatName.trim();
-                        if (!name) return;
-                        const entry: CustomVinylMaterial = {
-                          id: `cmat-${Date.now()}`,
-                          name,
-                          force: silForce,
-                          speed: silSpeed,
-                          passes: 1,
-                          closedOvercutMm: silClosedOvercut,
-                          lineOvercutMm: silLineOvercut,
-                          mirrorRecommended: silMirror,
-                          trackEnhancing: silTrackEnhance,
-                          matRecommended: silMatId,
-                          notes: "",
-                        };
-                        const next = upsertCustomVinylMaterial(customMaterials, entry);
-                        setCustomMaterials(next);
-                        saveCustomVinylMaterials(next);
-                        setSelectedPresetId(
-                          next.find((m) => m.name.toLowerCase() === name.toLowerCase())?.id ?? entry.id,
-                        );
-                        setSavingMatName(null);
-                        pushToast("success", `Özel reçete kaydedildi: ${name}`);
-                      }}
-                      className="h-6 px-2 rounded bg-accent text-white text-[10px]"
-                    >
-                      Ekle
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              <div className="grid grid-cols-2 gap-2">
-                <label className="space-y-1">
-                  <span className="text-[10px] text-muted">Basınç (1–{activeSilModel?.forceMax ?? 40})</span>
-                  <NumericInput min={1} max={activeSilModel?.forceMax ?? 40} value={silForce} onChange={(v) => { setSilForce(v); setSilDryRun(null); }} className="w-full h-7 rounded bg-bg border border-border px-2 font-mono text-text" />
-                </label>
-                <label className="space-y-1">
-                  <span className="text-[10px] text-muted">Hız (1–{activeSilModel?.speedStepsMax ?? 30})</span>
-                  <NumericInput min={1} max={activeSilModel?.speedStepsMax ?? 30} value={silSpeed} onChange={(v) => { setSilSpeed(v); setSilDryRun(null); }} className="w-full h-7 rounded bg-bg border border-border px-2 font-mono text-text" />
-                </label>
-                <label className="space-y-1">
-                  <span className="text-[10px] text-muted">Kapalı Overcut (mm)</span>
-                  <NumericInput min={0} max={5} step={0.05} value={silClosedOvercut} onChange={(v) => { setSilClosedOvercut(v); setSilDryRun(null); }} className="w-full h-7 rounded bg-bg border border-border px-2 font-mono text-text" />
-                </label>
-                <label className="space-y-1">
-                  <span className="text-[10px] text-muted">Köşe Overcut (mm)</span>
-                  <NumericInput min={0} max={2} step={0.05} value={silLineOvercut} onChange={(v) => { setSilLineOvercut(v); setSilDryRun(null); }} className="w-full h-7 rounded bg-bg border border-border px-2 font-mono text-text" />
-                </label>
-              </div>
-
-              <div className="space-y-1 text-[11px]">
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input type="checkbox" checked={silInteriorFirst} onChange={(e) => { setSilInteriorFirst(e.target.checked); setSilDryRun(null); }} className="accent-[var(--lc-accent)]" />
-                  <span>İç Konturlar Önce</span>
-                </label>
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input type="checkbox" checked={silMirror} disabled={silUseRegmarks} onChange={(e) => { setSilMirror(e.target.checked); setSilDryRun(null); }} className="accent-[var(--lc-accent)]" />
-                  <span>Kesimde Yatay Aynala (HTV)</span>
-                </label>
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input type="checkbox" checked={silWeld} onChange={(e) => { setSilWeld(e.target.checked); setSilDryRun(null); }} className="accent-[var(--lc-accent)]" />
-                  <span>Kesimde Kaynakla (Weld on Cut)</span>
-                </label>
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input type="checkbox" checked={silTrackEnhance} onChange={(e) => { setSilTrackEnhance(e.target.checked); setSilDryRun(null); }} className="accent-[var(--lc-accent)]" />
-                  <span>Track Enhancing (FY0, F≥19)</span>
-                </label>
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input type="checkbox" checked={silUseRegmarks} onChange={(e) => { setSilUseRegmarks(e.target.checked); if (e.target.checked) setSilMirror(false); setSilDryRun(null); }} className="accent-[var(--lc-accent)]" />
-                  <span>Optik Kayıt İşareti (Print &amp; Cut)</span>
-                </label>
-                {silUseRegmarks && (
-                  <>
-                    <label className="flex items-center gap-2 cursor-pointer pl-5 text-[10px] text-muted">
-                      <input type="checkbox" checked={silRegQuad} onChange={(e) => { setSilRegQuad(e.target.checked); setSilDryRun(null); }} className="accent-[var(--lc-accent)]" />
-                      <span>4-Noktalı Tarama (TB124 — Alpha)</span>
-                    </label>
-                    <div className="pl-5 text-[9.5px] font-mono text-muted">
-                      Kutu: Sol {silRegBox[0].toFixed(1)} · Üst {silRegBox[1].toFixed(1)} · {silRegBox[2].toFixed(1)}×{silRegBox[3].toFixed(1)} mm
-                    </div>
-                  </>
-                )}
-              </div>
-            </div>
-
-            <div className="flex-1 bg-bg p-4 flex flex-col gap-3 min-w-0 overflow-y-auto text-xs">
-              {/* Cihaz Keşfi & Salt-Okunur Sorgu */}
-              {cameoSyncedShapes && (
-                <div className="p-2.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 flex items-center justify-between gap-2 text-[11px] text-text">
-                  <span>Print &amp; Cut özel yerleşimi aktif ({cameoSyncedShapes.length} parça).</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const before = captureSnapshot();
-                      const after = captureSnapshot({ cameoSyncedShapes: null });
-                      recordHistory("Cameo yerleşim kilidini kaldır", before, after, false);
-                      setCameoSyncedShapes(null);
-                      setSilDryRun(null);
-                    }}
-                    className="px-2 py-0.5 rounded border border-emerald-500/40 bg-panel text-[10px] text-text hover:border-emerald-400"
-                  >
-                    Orijinal Tuvale Dön
-                  </button>
                 </div>
-              )}
-              <div className="p-3 rounded-lg border border-border bg-panel space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold text-text">Cihaz Bağlantısı &amp; Salt-Okunur Teşhis</span>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => {
-                      setBusy(true);
-                      void tauriApi
-                        .discoverSilhouetteCutters()
-                        .then((list) => {
-                          setCutters(list);
-                          pushToast("info", `${list.length} hedef listelendi.`);
-                        })
-                        .catch((err) => pushToast("error", errorToText(err)))
-                        .finally(() => setBusy(false));
-                    }}
-                    className="h-6 px-2 rounded border border-border bg-bg hover:border-purple-500/60 text-[10px] flex items-center gap-1"
-                  >
-                    <RefreshCw className="w-3 h-3" />
-                    Tara
-                  </button>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="space-y-1">
+                    <span className="text-[10px] text-muted">Basınç (1–{activeSilModel?.forceMax ?? 40})</span>
+                    <NumericInput min={1} max={activeSilModel?.forceMax ?? 40} value={silForce} onChange={(v) => { setSilForce(v); }} className="w-full h-7 rounded bg-bg border border-border px-2 font-mono text-text" />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-[10px] text-muted">Hız (1–{activeSilModel?.speedStepsMax ?? 30})</span>
+                    <NumericInput min={1} max={activeSilModel?.speedStepsMax ?? 30} value={silSpeed} onChange={(v) => { setSilSpeed(v); }} className="w-full h-7 rounded bg-bg border border-border px-2 font-mono text-text" />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-[10px] text-muted">Kapalı Overcut (mm)</span>
+                    <NumericInput min={0} max={5} step={0.05} value={silClosedOvercut} onChange={(v) => { setSilClosedOvercut(v); }} className="w-full h-7 rounded bg-bg border border-border px-2 font-mono text-text" />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-[10px] text-muted">Köşe Overcut (mm)</span>
+                    <NumericInput min={0} max={2} step={0.05} value={silLineOvercut} onChange={(v) => { setSilLineOvercut(v); }} className="w-full h-7 rounded bg-bg border border-border px-2 font-mono text-text" />
+                  </label>
                 </div>
-                <div className="flex gap-2">
-                  <select
-                    value={silEndpoint}
-                    onChange={(e) => setSilEndpoint(e.target.value)}
-                    className="flex-1 h-7 rounded bg-bg border border-border px-2 text-text font-mono text-[11px]"
-                  >
-                    {cutters.map((c) => (
-                      <option key={c.id} value={c.endpoint}>
-                        {c.name} [{c.transportKind.toUpperCase()}]
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => {
-                      setBusy(true);
-                      void tauriApi
-                        .querySilhouetteCutter(silEndpoint)
-                        .then((st) => {
-                          setSilStatus(st);
-                          pushToast("success", `${st.firmware} — ${st.statusLabel}`);
-                        })
-                        .catch((err) => pushToast("error", `Sorgu hatası: ${errorToText(err)}`))
-                        .finally(() => setBusy(false));
-                    }}
-                    className="h-7 px-3 rounded border border-accent/50 bg-accent/10 hover:bg-accent/20 text-accent font-medium whitespace-nowrap"
-                  >
-                    Cihazı Sorgula (Hareketsiz)
-                  </button>
-                </div>
-                {silStatus && (
-                  <div className="grid grid-cols-4 gap-2 pt-1 text-[10px] font-mono">
-                    <div className="p-1.5 rounded bg-bg border border-border"><div className="text-muted">Firmware</div><div className="text-text truncate">{silStatus.firmware}</div></div>
-                    <div className="p-1.5 rounded bg-bg border border-border"><div className="text-muted">Durum</div><div className={silStatus.statusCode === "0" ? "text-emerald-600 font-semibold" : "text-amber-600 font-semibold"}>{silStatus.statusLabel}</div></div>
-                    <div className="p-1.5 rounded bg-bg border border-border"><div className="text-muted">Yuva 1</div><div className="text-text">{silStatus.holder1Label}</div></div>
-                    <div className="p-1.5 rounded bg-bg border border-border"><div className="text-muted">Yuva 2</div><div className="text-text">{silStatus.holder2Label}</div></div>
-                  </div>
-                )}
-              </div>
 
-              {/* Katman Bazlı Kesim Ayarları & Sırası */}
-              {(() => {
-                const activeShapes = cameoSyncedShapes ?? shapes;
-                const layerCounts = new Map<string, number>();
-                for (const sh of activeShapes) {
-                  if (sh.type === "image") continue;
-                  layerCounts.set(sh.layerId, (layerCounts.get(sh.layerId) ?? 0) + 1);
-                }
-                const queueLayers = layers.filter((l) => !l.isToolLayer && layerCounts.has(l.id));
-                if (queueLayers.length === 0) return null;
-
-                const enabledLayers = queueLayers.filter((l) => !silDisabledLayerIds.has(l.id));
-                const totalActiveShapes = enabledLayers.reduce(
-                  (acc, l) => acc + (layerCounts.get(l.id) ?? 0),
-                  0,
-                );
-                const allEnabled = enabledLayers.length === queueLayers.length;
-                const dryRunOpsByLayer = new Map(
-                  (silDryRun?.operations ?? []).map((op) => [op.layerId, op]),
-                );
-
-                return (
-                  <div className="rounded-xl border border-border bg-panel overflow-hidden shadow-sm">
-                    <div className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 bg-surface/50 border-b border-border/80">
-                      <button
-                        type="button"
-                        onClick={() => setSilLayerQueueOpen((v) => !v)}
-                        className="flex items-center gap-2 text-left min-w-0"
-                      >
-                        {silLayerQueueOpen ? (
-                          <ChevronDown className="w-4 h-4 text-accent shrink-0" />
-                        ) : (
-                          <ChevronRight className="w-4 h-4 text-muted shrink-0" />
-                        )}
-                        <Layers className="w-4 h-4 text-accent shrink-0" />
-                        <span className="text-[13px] font-bold text-text">
-                          Katman Bazlı Kesim Ayarları &amp; Sırası
-                        </span>
-                        <span className="px-2 py-0.5 rounded-full bg-accent/15 text-accent text-[11px] font-semibold font-mono">
-                          {enabledLayers.length}/{queueLayers.length} katman aktif · {totalActiveShapes} nesne
-                        </span>
-                      </button>
-
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSilDisabledLayerIds(() => {
-                              if (allEnabled) {
-                                return new Set(queueLayers.map((l) => l.id));
-                              }
-                              return new Set();
-                            });
-                            setSilDryRun(null);
-                          }}
-                          className="h-7 px-2.5 rounded-md border border-border bg-panel hover:border-accent text-[11px] font-medium text-text"
-                        >
-                          {allEnabled ? "Tümünü Kapat" : "Tümünü Aç"}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={enabledLayers.length === 0}
-                          onClick={() => {
-                            for (const l of enabledLayers) {
-                              updateLayer(l.id, {
-                                vinylForce: silForce,
-                                vinylSpeed: silSpeed,
-                              });
-                            }
-                            setSilDryRun(null);
-                            pushToast(
-                              "info",
-                              `Genel basınç (F${silForce}) ve hız (S${silSpeed}) ${enabledLayers.length} aktif katmana uygulandı.`,
-                            );
-                          }}
-                          title="Sol paneldeki genel basınç ve hız değerlerini aktif katmanlara dağıt"
-                          className="h-7 px-2.5 rounded-md border border-accent/40 bg-accent/10 hover:bg-accent/20 text-[11px] font-medium text-accent disabled:opacity-40"
-                        >
-                          Genel Ayarı Dağıt
-                        </button>
-                      </div>
-                    </div>
-
-                    {silLayerQueueOpen && (
-                      <div className="p-3 space-y-2.5">
-                        <p className="text-[11px] text-muted">
-                          Katmanlar yukarıdan aşağıya sırayla işlenir. Her katmana ayrı yuva, uç türü, bıçak derinliği, basınç, hız ve paso tanımlayabilirsiniz.
-                        </p>
-
-                        <div className="space-y-2.5">
-                          {queueLayers.map((layer, idx) => {
-                            const enabled = !silDisabledLayerIds.has(layer.id);
-                            const count = layerCounts.get(layer.id) ?? 0;
-                            const holder = layer.vinylToolHolder ?? 1;
-                            const toolKind: SilhouetteToolKind =
-                              layer.vinylToolKind ?? (holder === 2 ? "pen" : "autoblade");
-                            const nonBlade = isNonBladeSilhouetteTool(toolKind);
-                            const autoDepthActive = holder === 1 && toolKind === "autoblade";
-                            const depthVal = Math.max(0, Math.min(10, layer.vinylAutobladeDepth ?? 3));
-                            const forceVal = Math.max(1, Math.min(40, layer.vinylForce ?? silForce));
-                            const speedVal = Math.max(1, Math.min(30, layer.vinylSpeed ?? silSpeed));
-                            const passesVal = Math.max(1, Math.min(10, layer.passes));
-                            const dryOp = dryRunOpsByLayer.get(layer.id);
-
-                            const roleLabel =
-                              layer.id === "layer-sticker-kiss"
-                                ? "Kiss-Cut · Yarım Kesim"
-                                : layer.id === "layer-sticker-die"
-                                  ? "Die-Cut · Tam Kesim"
-                                  : nonBlade
-                                    ? "Çizim / Kabartma"
-                                    : "Kesim";
-
-                            const forceBarColor =
-                              forceVal >= 25
-                                ? "bg-rose-500"
-                                : forceVal >= 16
-                                  ? "bg-amber-500"
-                                  : "bg-emerald-500";
-
-                            const warnings: Array<{ tone: "warn" | "info"; text: string }> = [];
-                            if (holder === 2 && toolKind === "autoblade") {
-                              warnings.push({
-                                tone: "warn",
-                                text: "Yuva 2'de AutoBlade otomatik ayarlanmaz — Yuva 1'e alın veya Manuel / Kalem seçin.",
-                              });
-                            }
-                            if (forceVal >= 25) {
-                              warnings.push({
-                                tone: "warn",
-                                text: "Yüksek basınç (F≥25): Kesim matı ve Track Enhancing önerilir.",
-                              });
-                            }
-                            if (layer.id === "layer-sticker-kiss" && forceVal >= 22) {
-                              warnings.push({
-                                tone: "warn",
-                                text: "Kiss-Cut için yüksek basınç: Taşıyıcı kağıdı kesebilir (önerilen F 8–16).",
-                              });
-                            }
-                            if (nonBlade) {
-                              warnings.push({
-                                tone: "info",
-                                text: "Çizim / kabartma ucunda bıçak ofseti ve overcut otomatik devre dışıdır.",
-                              });
-                            }
-
-                            return (
-                              <div
-                                key={layer.id}
-                                style={{ borderLeftColor: layer.swatchColor }}
-                                className={`rounded-lg border border-l-4 p-3 space-y-2.5 transition-opacity ${
-                                  enabled
-                                    ? "bg-bg/90 border-border shadow-sm"
-                                    : "bg-bg/40 border-border/60 opacity-60"
-                                }`}
-                              >
-                                {/* Satır 1: Kimlik & Eylemler */}
-                                <div className="flex flex-wrap items-center justify-between gap-2">
-                                  <div className="flex flex-wrap items-center gap-2 min-w-0">
-                                    <input
-                                      type="checkbox"
-                                      checked={enabled}
-                                      onChange={(e) => {
-                                        setSilDisabledLayerIds((prev) => {
-                                          const next = new Set(prev);
-                                          if (e.target.checked) next.delete(layer.id);
-                                          else next.add(layer.id);
-                                          return next;
-                                        });
-                                        setSilDryRun(null);
-                                      }}
-                                      className="w-4 h-4 accent-[var(--lc-accent)] cursor-pointer shrink-0"
-                                    />
-                                    <span className="px-1.5 py-0.5 rounded bg-surface border border-border font-mono font-bold text-[11px] text-text">
-                                      #{idx + 1}
-                                    </span>
-                                    <span
-                                      className="w-3.5 h-3.5 rounded-sm border border-black/25 shrink-0"
-                                      style={{ backgroundColor: layer.swatchColor }}
-                                    />
-                                    <span className="text-[13px] font-bold text-text truncate">
-                                      {layer.name}
-                                    </span>
-                                    <span className="px-2 py-0.5 rounded-full bg-surface border border-border text-[10px] font-medium text-muted">
-                                      {roleLabel}
-                                    </span>
-                                    <span className="px-2 py-0.5 rounded-full bg-surface border border-border font-mono text-[10px] text-text">
-                                      {count} nesne
-                                    </span>
-                                    {dryOp && (
-                                      <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/40 font-mono text-[10px] text-emerald-700 font-medium">
-                                        {dryOp.pathCount} yol
-                                      </span>
-                                    )}
-                                    {!enabled && (
-                                      <span className="px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/40 text-[10px] text-amber-700 font-medium">
-                                        Atlanacak
-                                      </span>
-                                    )}
-                                  </div>
-
-                                  <div className="flex flex-wrap items-center gap-1.5">
-                                    <div className="flex items-center gap-0.5">
-                                      <button
-                                        type="button"
-                                        disabled={idx === 0}
-                                        title="Yukarı taşı"
-                                        onClick={() => {
-                                          reorderLayer(layer.id, "up");
-                                          setSilDryRun(null);
-                                        }}
-                                        className="h-7 w-7 rounded-md border border-border bg-panel hover:border-accent flex items-center justify-center text-text disabled:opacity-35"
-                                      >
-                                        <ArrowUp className="w-3.5 h-3.5" />
-                                      </button>
-                                      <button
-                                        type="button"
-                                        disabled={idx === queueLayers.length - 1}
-                                        title="Aşağı taşı"
-                                        onClick={() => {
-                                          reorderLayer(layer.id, "down");
-                                          setSilDryRun(null);
-                                        }}
-                                        className="h-7 w-7 rounded-md border border-border bg-panel hover:border-accent flex items-center justify-center text-text disabled:opacity-35"
-                                      >
-                                        <ArrowDown className="w-3.5 h-3.5" />
-                                      </button>
-                                    </div>
-
-                                    <select
-                                      value=""
-                                      onChange={(e) => {
-                                        const pid = e.target.value;
-                                        if (!pid) return;
-                                        const pr = mediaPresets.find((p) => p.id === pid);
-                                        const cm = customMaterials.find((m) => m.id === pid);
-                                        if (pr) {
-                                          updateLayer(layer.id, {
-                                            vinylToolHolder: pr.toolHolder,
-                                            vinylToolKind: pr.toolKind as SilhouetteToolKind,
-                                            vinylAutobladeDepth: pr.autobladeDepth,
-                                            vinylForce: pr.force,
-                                            vinylSpeed: pr.speed,
-                                            passes: Math.max(1, pr.passes),
-                                          });
-                                          setSilDryRun(null);
-                                          pushToast("success", `"${layer.name}" ← ${pr.name} (F${pr.force} / S${pr.speed})`);
-                                        } else if (cm) {
-                                          updateLayer(layer.id, {
-                                            vinylForce: cm.force,
-                                            vinylSpeed: cm.speed,
-                                          });
-                                          setSilDryRun(null);
-                                          pushToast("success", `"${layer.name}" ← ${cm.name} (F${cm.force} / S${cm.speed})`);
-                                        }
-                                      }}
-                                      className="h-7 rounded-md bg-panel border border-border hover:border-accent px-2 text-[11px] text-text"
-                                    >
-                                      <option value="">Reçete Uygula…</option>
-                                      {groupedMediaPresets.map(([category, items]) => (
-                                        <optgroup key={category} label={category}>
-                                          {items.map((p) => (
-                                            <option key={p.id} value={p.id}>
-                                              {p.name} (F{p.force}/S{p.speed})
-                                            </option>
-                                          ))}
-                                        </optgroup>
-                                      ))}
-                                      {customMaterials.length > 0 && (
-                                        <optgroup label="Özel Reçetelerim">
-                                          {customMaterials.map((m) => (
-                                            <option key={m.id} value={m.id}>
-                                              ★ {m.name} (F{m.force}/S{m.speed})
-                                            </option>
-                                          ))}
-                                        </optgroup>
-                                      )}
-                                    </select>
-
-                                    <button
-                                      type="button"
-                                      disabled={busy}
-                                      onClick={() => {
-                                        setBusy(true);
-                                        void tauriApi
-                                          .buildSilhouetteDryRun(currentSilReq(layer.id))
-                                          .then((res) => {
-                                            setSilDryRun(res);
-                                            setSilViewMode("visual");
-                                            pushToast(
-                                              "success",
-                                              `Katman doğrulandı (${layer.name}): ${res.pathCount} yol, ${res.totalCutLengthMm.toFixed(1)} mm.`,
-                                            );
-                                          })
-                                          .catch((err) => pushToast("error", errorToText(err)))
-                                          .finally(() => setBusy(false));
-                                      }}
-                                      title="Yalnızca bu katmanı doğrula / önizle"
-                                      className="h-7 px-2.5 rounded-md border border-accent/50 bg-accent/10 hover:bg-accent/20 text-accent text-[11px] font-semibold whitespace-nowrap disabled:opacity-40"
-                                    >
-                                      Sadece Önizle
-                                    </button>
-                                  </div>
-                                </div>
-
-                                {/* Satır 2: Açık Etiketli 6'lı Parametre Izgarası */}
-                                <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-2.5 pt-1">
-                                  <label className="space-y-1">
-                                    <span className="text-[11px] font-medium text-muted block">
-                                      Takım Yuvası
-                                    </span>
-                                    <select
-                                      value={holder}
-                                      onChange={(e) => {
-                                        updateLayer(layer.id, {
-                                          vinylToolHolder: Number(e.target.value) as 1 | 2,
-                                        });
-                                        setSilDryRun(null);
-                                      }}
-                                      className="w-full h-8 rounded-md bg-panel border border-border px-2 text-xs text-text"
-                                    >
-                                      <option value={1}>Yuva 1 (Ana)</option>
-                                      <option value={2}>Yuva 2 (İkincil)</option>
-                                    </select>
-                                  </label>
-
-                                  <label className="space-y-1">
-                                    <span className="text-[11px] font-medium text-muted block">
-                                      Takım / Uç Türü
-                                    </span>
-                                    <select
-                                      value={toolKind}
-                                      onChange={(e) => {
-                                        updateLayer(layer.id, {
-                                          vinylToolKind: e.target.value as SilhouetteToolKind,
-                                        });
-                                        setSilDryRun(null);
-                                      }}
-                                      className="w-full h-8 rounded-md bg-panel border border-border px-2 text-xs text-text"
-                                    >
-                                      {SIL_TOOL_OPTIONS.map((opt) => (
-                                        <option key={opt.id} value={opt.id}>
-                                          {opt.label}
-                                        </option>
-                                      ))}
-                                    </select>
-                                  </label>
-
-                                  <div className="space-y-1">
-                                    <span className="text-[11px] font-medium text-muted block">
-                                      Bıçak Derinliği (0–10)
-                                    </span>
-                                    {autoDepthActive ? (
-                                      <>
-                                        <NumericInput
-                                          min={0}
-                                          max={10}
-                                          value={depthVal}
-                                          onChange={(v) => {
-                                            updateLayer(layer.id, {
-                                              vinylAutobladeDepth: Math.max(0, Math.min(10, Math.round(v))),
-                                            });
-                                            setSilDryRun(null);
-                                          }}
-                                          className="w-full h-8 rounded-md bg-panel border border-border px-2 font-mono text-xs text-text"
-                                        />
-                                        <div className="h-1.5 rounded-full bg-surface overflow-hidden">
-                                          <div
-                                            className="h-full bg-accent transition-all"
-                                            style={{ width: `${(depthVal / 10) * 100}%` }}
-                                          />
-                                        </div>
-                                      </>
-                                    ) : (
-                                      <div className="w-full h-8 rounded-md bg-surface/70 border border-border/70 px-2 flex items-center text-[11px] text-muted">
-                                        {nonBlade ? "Uygulanmaz" : "Manuel Bıçak"}
-                                      </div>
-                                    )}
-                                  </div>
-
-                                  <label className="space-y-1">
-                                    <span className="text-[11px] font-medium text-muted block">
-                                      Basınç / Force (1–40)
-                                    </span>
-                                    <NumericInput
-                                      min={1}
-                                      max={40}
-                                      value={forceVal}
-                                      onChange={(v) => {
-                                        updateLayer(layer.id, { vinylForce: Math.round(v) });
-                                        setSilDryRun(null);
-                                      }}
-                                      className="w-full h-8 rounded-md bg-panel border border-border px-2 font-mono text-xs text-text"
-                                    />
-                                    <div className="h-1.5 rounded-full bg-surface overflow-hidden">
-                                      <div
-                                        className={`h-full transition-all ${forceBarColor}`}
-                                        style={{ width: `${(forceVal / 40) * 100}%` }}
-                                      />
-                                    </div>
-                                  </label>
-
-                                  <label className="space-y-1">
-                                    <span className="text-[11px] font-medium text-muted block">
-                                      Hız / Speed (1–30)
-                                    </span>
-                                    <NumericInput
-                                      min={1}
-                                      max={30}
-                                      value={speedVal}
-                                      onChange={(v) => {
-                                        updateLayer(layer.id, { vinylSpeed: Math.round(v) });
-                                        setSilDryRun(null);
-                                      }}
-                                      className="w-full h-8 rounded-md bg-panel border border-border px-2 font-mono text-xs text-text"
-                                    />
-                                    <span className="text-[10px] text-muted block">
-                                      {getSilSpeedHint(speedVal)}
-                                    </span>
-                                  </label>
-
-                                  <label className="space-y-1">
-                                    <span className="text-[11px] font-medium text-muted block">
-                                      Paso / Geçiş (1–10)
-                                    </span>
-                                    <NumericInput
-                                      min={1}
-                                      max={10}
-                                      value={passesVal}
-                                      onChange={(v) => {
-                                        updateLayer(layer.id, { passes: Math.max(1, Math.round(v)) });
-                                        setSilDryRun(null);
-                                      }}
-                                      className="w-full h-8 rounded-md bg-panel border border-border px-2 font-mono text-xs text-text"
-                                    />
-                                    <span className="text-[10px] text-muted block">
-                                      {passesVal > 1 ? `${passesVal}× tekrar` : "Tek geçiş"}
-                                    </span>
-                                  </label>
-                                </div>
-
-                                {/* Satır 3: Özet & Akıllı Uyarılar */}
-                                <div className="pt-2 border-t border-border/60 space-y-1.5">
-                                  <div className="text-[11px] text-muted">
-                                    <strong className="text-text font-semibold">Özet:</strong>{" "}
-                                    Yuva {holder} · {getSilToolLabel(toolKind)}
-                                    {autoDepthActive ? ` (Derinlik ${depthVal})` : ""} · Basınç{" "}
-                                    <span className="font-mono text-text">{forceVal}</span> · Hız{" "}
-                                    <span className="font-mono text-text">{speedVal}</span> ·{" "}
-                                    <span className="font-mono text-text">{passesVal}</span> paso
-                                  </div>
-                                  {warnings.length > 0 && (
-                                    <div className="flex flex-wrap gap-1.5">
-                                      {warnings.map((w, wi) => (
-                                        <div
-                                          key={wi}
-                                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10.5px] font-medium ${
-                                            w.tone === "warn"
-                                              ? "border-amber-500/50 bg-amber-500/10 text-amber-700"
-                                              : "border-accent/40 bg-accent/10 text-accent"
-                                          }`}
-                                        >
-                                          {w.tone === "warn" ? (
-                                            <AlertTriangle className="w-3 h-3 shrink-0" />
-                                          ) : (
-                                            <Info className="w-3 h-3 shrink-0" />
-                                          )}
-                                          <span>{w.text}</span>
-                                        </div>
-                                      ))}
-                                    </div>
-                                  )}
-                                </div>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                );
-              })()}
-
-              {/* Önizleme Alanı + Sağ Kontrol & Telemetri Paneli */}
-              <div className="flex flex-col lg:flex-row gap-3 flex-1 min-h-[380px]">
-                {/* Sol: Önizleme / GP-GL Ekranı */}
-                <div className="flex-1 min-w-0 flex flex-col gap-2 min-h-[360px]">
-                  {!silDryRun ? (
-                    <div className="flex-1 rounded-xl border border-dashed border-border bg-panel/40 flex items-center justify-center text-muted text-center p-6 leading-relaxed">
-                      <div>
-                        <p className="font-medium text-text mb-1">Henüz doğrulama / önizleme yapılmadı</p>
-                        <p className="text-[11px]">
-                          Sağ paneldeki &ldquo;Doğrula / Dry-Run&rdquo; butonuna tıklayarak katman planını,
-                          kesim yollarını ve GP-GL komutlarını görebilirsiniz.
-                          <br />
-                          Donanım olmadan &ldquo;Sanal CAMEO 5 Alpha (Simülatör)&rdquo; ile tüm akışı test edebilirsiniz.
-                        </p>
-                      </div>
-                    </div>
-                  ) : (
+                <div className="space-y-1 text-[11px] pt-1 border-t border-border/60">
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input type="checkbox" checked={silInteriorFirst} onChange={(e) => { setSilInteriorFirst(e.target.checked); }} className="accent-[var(--lc-accent)]" />
+                    <span>İç Konturlar Önce</span>
+                  </label>
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input type="checkbox" checked={silMirror} disabled={silUseRegmarks} onChange={(e) => { setSilMirror(e.target.checked); }} className="accent-[var(--lc-accent)]" />
+                    <span>Kesimde Yatay Aynala (HTV)</span>
+                  </label>
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input type="checkbox" checked={silWeld} onChange={(e) => { setSilWeld(e.target.checked); }} className="accent-[var(--lc-accent)]" />
+                    <span>Kesimde Kaynakla (Weld on Cut)</span>
+                  </label>
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input type="checkbox" checked={silTrackEnhance} onChange={(e) => { setSilTrackEnhance(e.target.checked); }} className="accent-[var(--lc-accent)]" />
+                    <span>Track Enhancing (FY0, F≥19)</span>
+                  </label>
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input type="checkbox" checked={silUseRegmarks} onChange={(e) => { setSilUseRegmarks(e.target.checked); if (e.target.checked) setSilMirror(false); }} className="accent-[var(--lc-accent)]" />
+                    <span>Optik Kayıt İşareti (Print &amp; Cut)</span>
+                  </label>
+                  {silUseRegmarks && (
                     <>
-                      {silDryRun.warnings.map((w, i) => (
-                        <div key={i} className="p-2 rounded border border-amber-500/50 bg-amber-500/10 text-amber-700 text-[11px] font-medium shrink-0">
-                          {w}
-                        </div>
-                      ))}
-                      {silViewMode === "visual" ? (
-                        <SilhouettePreviewCanvas
-                          dryRun={silDryRun}
-                          liveProgress={silLiveProgress}
-                          expanded={silPreviewExpanded}
-                          onToggleExpand={() => setSilPreviewExpanded((v) => !v)}
-                          onCancelSend={() => {
-                            void tauriApi.cancelSilhouetteJob().catch(() => { });
-                          }}
-                        />
-                      ) : (
-                        <>
-                          <div className="rounded border border-border bg-panel overflow-hidden shrink-0">
-                            <table className="w-full text-[10px] font-mono">
-                              <thead className="bg-bg text-muted border-b border-border">
-                                <tr>
-                                  <th className="text-left px-2 py-1">Katman</th>
-                                  <th className="px-2 py-1">Yuva</th>
-                                  <th className="px-2 py-1">Takım</th>
-                                  <th className="px-2 py-1">Derinlik</th>
-                                  <th className="px-2 py-1">F / S</th>
-                                  <th className="px-2 py-1">Paso</th>
-                                  <th className="text-right px-2 py-1">Yol</th>
-                                </tr>
-                              </thead>
-                              <tbody className="divide-y divide-border/40">
-                                {silDryRun.operations.map((op) => (
-                                  <tr key={op.layerId}>
-                                    <td className="px-2 py-1 text-text">{op.layerName}</td>
-                                    <td className="text-center px-2 py-1">Tool {op.toolHolder}</td>
-                                    <td className="text-center px-2 py-1">{op.toolKind}</td>
-                                    <td className="text-center px-2 py-1">{op.autobladeDepth >= 0 ? op.autobladeDepth : "Man"}</td>
-                                    <td className="text-center px-2 py-1">{op.force} / {op.speed}</td>
-                                    <td className="text-center px-2 py-1">{op.passes}×</td>
-                                    <td className="text-right px-2 py-1">{op.pathCount}</td>
-                                  </tr>
-                                ))}
-                              </tbody>
-                            </table>
-                          </div>
-                          <pre className="flex-1 min-h-[140px] overflow-auto p-2 rounded border border-border bg-[#0d1015] text-slate-200 text-[10px] font-mono leading-relaxed">
-                            {silDryRun.previewCommands.join("\n")}
-                            {silDryRun.commandCount > silDryRun.previewCommands.length
-                              ? `\n… (+${silDryRun.commandCount - silDryRun.previewCommands.length} komut daha)`
-                              : ""}
-                          </pre>
-                        </>
-                      )}
+                      <label className="flex items-center gap-2 cursor-pointer pl-5 text-[10px] text-muted">
+                        <input type="checkbox" checked={silRegQuad} onChange={(e) => { setSilRegQuad(e.target.checked); }} className="accent-[var(--lc-accent)]" />
+                        <span>4-Noktalı Tarama (TB124 — Alpha)</span>
+                      </label>
+                      <div className="pl-5 text-[9.5px] font-mono text-muted">
+                        Kutu: Sol {silRegBox[0].toFixed(1)} · Üst {silRegBox[1].toFixed(1)} · {silRegBox[2].toFixed(1)}×{silRegBox[3].toFixed(1)} mm
+                      </div>
                     </>
                   )}
                 </div>
-
-                {/* Sağ: İşlem Butonları, Görünüm Seçici & Telemetri Paneli */}
-                <aside className="w-full lg:w-[260px] shrink-0 rounded-xl border border-border bg-panel p-3 flex flex-col gap-3 shadow-sm">
-                  <div className="space-y-2">
-                    <div className="text-[11px] font-bold uppercase tracking-wide text-muted">
-                      İşlem &amp; Gönderim
-                    </div>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => {
-                        setBusy(true);
-                        void tauriApi
-                          .buildSilhouetteDryRun(currentSilReq())
-                          .then((res) => {
-                            setSilDryRun(res);
-                            pushToast(
-                              "success",
-                              `Doğrulama OK: ${res.commandCount} komut, ${res.pathCount} yol (${res.totalCutLengthMm.toFixed(1)} mm).`,
-                            );
-                          })
-                          .catch((err) => {
-                            setSilDryRun(null);
-                            pushToast("error", `Doğrulama hatası: ${errorToText(err)}`);
-                          })
-                          .finally(() => setBusy(false));
-                      }}
-                      className="w-full h-9 px-3 rounded-lg bg-purple-600 hover:bg-purple-500 text-white font-semibold flex items-center justify-center gap-1.5 disabled:opacity-40"
-                    >
-                      <CheckCircle2 className="w-4 h-4" />
-                      <span>Doğrula / Dry-Run</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busy || !silDryRun}
-                      onClick={() => {
-                        setSilViewMode("visual");
-                        setSilLiveProgress({
-                          phase: "checking",
-                          sentBytes: 0,
-                          totalBytes: silDryRun?.byteCount ?? 0,
-                          percent: 0,
-                          simulated: silEndpoint.startsWith("mock://"),
-                          done: false,
-                          message: "Kesici bağlantısı hazırlanıyor...",
-                        });
-                        setBusy(true);
-                        void tauriApi
-                          .sendSilhouetteJob(silEndpoint, currentSilReq())
-                          .then((bytes) =>
-                            pushToast("success", `Kesim işi gönderildi (${bytes} bayt → ${silEndpoint}).`),
-                          )
-                          .catch((err) => {
-                            const msg = errorToText(err);
-                            setSilLiveProgress((prev) =>
-                              prev?.phase === "cancelled"
-                                ? prev
-                                : {
-                                  phase: "error",
-                                  sentBytes: prev?.sentBytes ?? 0,
-                                  totalBytes: prev?.totalBytes ?? 0,
-                                  percent: prev?.percent ?? 0,
-                                  simulated: silEndpoint.startsWith("mock://"),
-                                  done: true,
-                                  message: msg,
-                                },
-                            );
-                            pushToast("error", `Gönderim hatası: ${msg}`);
-                          })
-                          .finally(() => setBusy(false));
-                      }}
-                      className="w-full h-9 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold flex items-center justify-center gap-1.5 disabled:opacity-40"
-                    >
-                      <Send className="w-4 h-4" />
-                      <span>Kesiciye Gönder</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => {
-                        setBusy(true);
-                        void tauriApi
-                          .sendSilhouetteCalibrationTest(
-                            silEndpoint,
-                            silModelId,
-                            silMatId,
-                            silMediaW,
-                            silMediaH,
-                          )
-                          .then((bytes) =>
-                            pushToast("success", `Güvenli kalem testi gönderildi (${bytes} bayt).`),
-                          )
-                          .catch((err) => pushToast("error", `Test hatası: ${errorToText(err)}`))
-                          .finally(() => setBusy(false));
-                      }}
-                      className="w-full h-8 px-3 rounded-lg border border-amber-500/50 bg-amber-500/10 hover:bg-amber-500/20 text-amber-700 font-medium flex items-center justify-center gap-1.5 disabled:opacity-40"
-                    >
-                      <PenTool className="w-3.5 h-3.5" />
-                      <span>Güvenli Kalem Testi (20×20)</span>
-                    </button>
-                  </div>
-
-                  <div className="pt-2.5 border-t border-border/80 space-y-1.5">
-                    <div className="text-[11px] font-bold uppercase tracking-wide text-muted">
-                      Önizleme Görünümü
-                    </div>
-                    <div className="grid grid-cols-2 rounded-lg overflow-hidden border border-border bg-bg text-[11px]">
-                      <button
-                        type="button"
-                        onClick={() => setSilViewMode("visual")}
-                        className={`h-8 px-2 transition-colors ${
-                          silViewMode === "visual"
-                            ? "bg-purple-600 text-white font-semibold"
-                            : "text-muted hover:text-text"
-                        }`}
-                      >
-                        Görsel
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setSilViewMode("commands")}
-                        className={`h-8 px-2 border-l border-border transition-colors ${
-                          silViewMode === "commands"
-                            ? "bg-purple-600 text-white font-semibold"
-                            : "text-muted hover:text-text"
-                        }`}
-                      >
-                        Operasyon &amp; GP-GL
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="pt-2.5 border-t border-border/80 space-y-2">
-                    <div className="text-[11px] font-bold uppercase tracking-wide text-muted">
-                      İş Özeti
-                    </div>
-                    <div className="grid grid-cols-2 gap-2 font-mono">
-                      <div className="p-2 rounded-lg bg-bg border border-border">
-                        <div className="text-[10px] text-muted font-sans">Komut</div>
-                        <div className="text-[13px] font-bold text-text">
-                          {silDryRun ? silDryRun.commandCount.toLocaleString("tr-TR") : "—"}
-                        </div>
-                      </div>
-                      <div className="p-2 rounded-lg bg-bg border border-border">
-                        <div className="text-[10px] text-muted font-sans">Boyut</div>
-                        <div className="text-[13px] font-bold text-text">
-                          {silDryRun ? `${silDryRun.byteCount.toLocaleString("tr-TR")} B` : "—"}
-                        </div>
-                      </div>
-                      <div className="p-2 rounded-lg bg-bg border border-border">
-                        <div className="text-[10px] text-muted font-sans">Yol</div>
-                        <div className="text-[13px] font-bold text-text">
-                          {silDryRun ? silDryRun.pathCount.toLocaleString("tr-TR") : "—"}
-                        </div>
-                      </div>
-                      <div className="p-2 rounded-lg bg-bg border border-border">
-                        <div className="text-[10px] text-muted font-sans">Kesim Mesafesi</div>
-                        <div className="text-[13px] font-bold text-text">
-                          {silDryRun ? `${silDryRun.totalCutLengthMm.toFixed(1)} mm` : "—"}
-                        </div>
-                      </div>
-                    </div>
-                    {!silDryRun && (
-                      <p className="text-[10.5px] text-muted leading-snug">
-                        Gönderim öncesi komutu hesaplamak için Doğrula / Dry-Run&apos;a tıklayın.
-                      </p>
-                    )}
-                  </div>
-                </aside>
               </div>
+            </DockablePanelCard>
+          );
+
+          const renderActionsCard = () => (
+            <DockablePanelCard
+              key="send-actions"
+              id="actions"
+              title="İşlem, Gönderim & Özet"
+              icon={<Send className="w-3.5 h-3.5 text-emerald-600" />}
+              cardClass="border-border bg-surface/50"
+              floatWidthClass="w-[310px]"
+              dockTooltip="Sütuna geri sabitle"
+              collapsed={sendPanelCollapsed.actions}
+              onToggleCollapse={() => toggleSendPanelCollapse("actions")}
+              floating={sendPanelFloating.actions}
+              onToggleFloat={() => toggleSendPanelFloat("actions")}
+              position={sendPanelPos.actions}
+              onMovePosition={(pos) => moveSendPanelPos("actions", pos)}
+              zIndex={sendPanelZ.actions}
+              onFocusFloat={() => focusSendPanel("actions")}
+            >
+              <div className="space-y-2 text-xs">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    setSilPreviewOnlyLayerId(null);
+                    setSilDryRunError(null);
+                    const seq = ++silDryRunSeqRef.current;
+                    setBusy(true);
+                    setSilDryRunRefreshing(true);
+                    void tauriApi
+                      .buildSilhouetteDryRun(currentSilReq())
+                      .then((res) => {
+                        if (silDryRunSeqRef.current !== seq) return;
+                        setSilDryRun(res);
+                        setSilDryRunError(null);
+                        pushToast(
+                          "success",
+                          `Doğrulama OK: ${res.commandCount} komut, ${res.pathCount} yol (${res.totalCutLengthMm.toFixed(1)} mm).`,
+                        );
+                      })
+                      .catch((err) => {
+                        if (silDryRunSeqRef.current !== seq) return;
+                        const msg = errorToText(err);
+                        setSilDryRun(null);
+                        setSilDryRunError(msg);
+                        pushToast("error", `Doğrulama hatası: ${msg}`);
+                      })
+                      .finally(() => {
+                        if (silDryRunSeqRef.current === seq) {
+                          setSilDryRunRefreshing(false);
+                        }
+                        setBusy(false);
+                      });
+                  }}
+                  className="w-full h-9 px-3 rounded-lg bg-purple-600 hover:bg-purple-500 text-white font-semibold flex items-center justify-center gap-1.5 disabled:opacity-40"
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>Doğrula / Dry-Run</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={busy || silDryRunRefreshing || !silDryRun}
+                  onClick={() => {
+                    setSilViewMode("visual");
+                    setSilLiveProgress({
+                      phase: "checking",
+                      sentBytes: 0,
+                      totalBytes: silDryRun?.byteCount ?? 0,
+                      percent: 0,
+                      simulated: silEndpoint.startsWith("mock://"),
+                      done: false,
+                      message: "Kesici bağlantısı hazırlanıyor...",
+                    });
+                    setBusy(true);
+                    void tauriApi
+                      .sendSilhouetteJob(silEndpoint, currentSilReq(silPreviewOnlyLayerId ?? undefined))
+                      .then((bytes) =>
+                        pushToast("success", `Kesim işi gönderildi (${bytes} bayt → ${silEndpoint}).`),
+                      )
+                      .catch((err) => {
+                        const msg = errorToText(err);
+                        setSilLiveProgress((prev) =>
+                          prev?.phase === "cancelled"
+                            ? prev
+                            : {
+                              phase: "error",
+                              sentBytes: prev?.sentBytes ?? 0,
+                              totalBytes: prev?.totalBytes ?? 0,
+                              percent: prev?.percent ?? 0,
+                              simulated: silEndpoint.startsWith("mock://"),
+                              done: true,
+                              message: msg,
+                            },
+                        );
+                        pushToast("error", `Gönderim hatası: ${msg}`);
+                      })
+                      .finally(() => setBusy(false));
+                  }}
+                  className="w-full h-9 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold flex items-center justify-center gap-1.5 disabled:opacity-40"
+                >
+                  <Send className="w-4 h-4" />
+                  <span>Kesiciye Gönder</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    setBusy(true);
+                    void tauriApi
+                      .sendSilhouetteCalibrationTest(
+                        silEndpoint,
+                        silModelId,
+                        silMatId,
+                        silMediaW,
+                        silMediaH,
+                      )
+                      .then((bytes) =>
+                        pushToast("success", `Güvenli kalem testi gönderildi (${bytes} bayt).`),
+                      )
+                      .catch((err) => pushToast("error", `Test hatası: ${errorToText(err)}`))
+                      .finally(() => setBusy(false));
+                  }}
+                  className="w-full h-8 px-3 rounded-lg border border-amber-500/50 bg-amber-500/10 hover:bg-amber-500/20 text-amber-700 font-medium flex items-center justify-center gap-1.5 disabled:opacity-40"
+                >
+                  <PenTool className="w-3.5 h-3.5" />
+                  <span>Güvenli Kalem Testi (20×20)</span>
+                </button>
+
+                <div className="pt-2 border-t border-border/70 grid grid-cols-2 gap-1.5 font-mono">
+                  <div className="px-2 py-1.5 rounded-lg bg-bg border border-border">
+                    <div className="text-[9.5px] text-muted font-sans">Komut</div>
+                    <div className="text-[12px] font-bold text-text">
+                      {silDryRun ? silDryRun.commandCount.toLocaleString("tr-TR") : "—"}
+                    </div>
+                  </div>
+                  <div className="px-2 py-1.5 rounded-lg bg-bg border border-border">
+                    <div className="text-[9.5px] text-muted font-sans">Boyut</div>
+                    <div className="text-[12px] font-bold text-text">
+                      {silDryRun ? `${silDryRun.byteCount.toLocaleString("tr-TR")} B` : "—"}
+                    </div>
+                  </div>
+                  <div className="px-2 py-1.5 rounded-lg bg-bg border border-border">
+                    <div className="text-[9.5px] text-muted font-sans">Yol</div>
+                    <div className="text-[12px] font-bold text-text">
+                      {silDryRun ? silDryRun.pathCount.toLocaleString("tr-TR") : "—"}
+                    </div>
+                  </div>
+                  <div className="px-2 py-1.5 rounded-lg bg-bg border border-border">
+                    <div className="text-[9.5px] text-muted font-sans">Kesim Mesafesi</div>
+                    <div className="text-[12px] font-bold text-text">
+                      {silDryRun ? `${silDryRun.totalCutLengthMm.toFixed(1)} mm` : "—"}
+                    </div>
+                  </div>
+                </div>
+                {!silDryRun && (
+                  <p className="text-[10px] text-muted leading-snug">
+                    Gönderim öncesi komutu hesaplamak için Doğrula / Dry-Run&apos;a tıklayın.
+                  </p>
+                )}
+              </div>
+            </DockablePanelCard>
+          );
+
+          const renderLayersBulkBar = () => (
+            <div className="px-2.5 py-1.5 border-b border-border/80 bg-surface/50 flex items-center justify-between gap-1.5 shrink-0">
+              <button
+                type="button"
+                disabled={queueLayers.length === 0}
+                onClick={() => {
+                  setSilDisabledLayerIds(() => {
+                    if (allEnabled) {
+                      return new Set(queueLayers.map((l) => l.id));
+                    }
+                    return new Set();
+                  });
+                  setSilPreviewOnlyLayerId(null);
+                }}
+                className="h-6 px-2 rounded-md border border-border bg-panel hover:border-accent text-[10.5px] font-medium text-text disabled:opacity-40"
+              >
+                {allEnabled ? "Tümünü Kapat" : "Tümünü Aç"}
+              </button>
+              <button
+                type="button"
+                disabled={enabledLayers.length === 0}
+                onClick={() => {
+                  for (const l of enabledLayers) {
+                    updateLayer(l.id, {
+                      vinylForce: silForce,
+                      vinylSpeed: silSpeed,
+                    });
+                  }
+                  pushToast(
+                    "info",
+                    `Genel basınç (F${silForce}) ve hız (S${silSpeed}) ${enabledLayers.length} aktif katmana uygulandı.`,
+                  );
+                }}
+                title="Genel basınç ve hız değerlerini aktif katmanlara dağıt"
+                className="h-6 px-2 rounded-md border border-accent/40 bg-accent/10 hover:bg-accent/20 text-[10.5px] font-medium text-accent disabled:opacity-40"
+              >
+                Genel Ayarı Dağıt
+              </button>
             </div>
-          </div>
-        )}
+          );
+
+          const renderLayersBody = () => {
+            if (queueLayers.length === 0) {
+              return (
+                <div className="rounded-lg border border-dashed border-border bg-panel/40 p-4 text-center text-[11px] text-muted">
+                  Kesilebilir vektör katmanı yok.
+                </div>
+              );
+            }
+            return (
+              <div className="space-y-2.5">
+                {queueLayers.map((layer, idx) => {
+                  const enabled = !silDisabledLayerIds.has(layer.id);
+                  const count = layerCounts.get(layer.id) ?? 0;
+                  const holder = layer.vinylToolHolder ?? 1;
+                  const toolKind: SilhouetteToolKind =
+                    layer.vinylToolKind ?? (holder === 2 ? "pen" : "autoblade");
+                  const nonBlade = isNonBladeSilhouetteTool(toolKind);
+                  const autoDepthActive = holder === 1 && toolKind === "autoblade";
+                  const depthVal = Math.max(0, Math.min(10, layer.vinylAutobladeDepth ?? 3));
+                  const forceVal = Math.max(1, Math.min(40, layer.vinylForce ?? silForce));
+                  const speedVal = Math.max(1, Math.min(30, layer.vinylSpeed ?? silSpeed));
+                  const passesVal = Math.max(1, Math.min(10, layer.passes));
+                  const dryOp = dryRunOpsByLayer.get(layer.id);
+                  const isCardCollapsed = sendCollapsedLayerIds.has(layer.id);
+
+                  const roleLabel =
+                    layer.id === "layer-sticker-kiss"
+                      ? "Kiss-Cut"
+                      : layer.id === "layer-sticker-die"
+                        ? "Die-Cut"
+                        : nonBlade
+                          ? "Çizim"
+                          : "Kesim";
+
+                  const forceBarColor =
+                    forceVal >= 25
+                      ? "bg-rose-500"
+                      : forceVal >= 16
+                        ? "bg-amber-500"
+                        : "bg-emerald-500";
+
+                  const warnings: Array<{ tone: "warn" | "info"; text: string }> = [];
+                  if (holder === 2 && toolKind === "autoblade") {
+                    warnings.push({
+                      tone: "warn",
+                      text: "Yuva 2'de AutoBlade otomatik ayarlanmaz — Yuva 1'e alın veya Manuel / Kalem seçin.",
+                    });
+                  }
+                  if (forceVal >= 25) {
+                    warnings.push({
+                      tone: "warn",
+                      text: "Yüksek basınç (F≥25): Kesim matı ve Track Enhancing önerilir.",
+                    });
+                  }
+                  if (layer.id === "layer-sticker-kiss" && forceVal >= 22) {
+                    warnings.push({
+                      tone: "warn",
+                      text: "Kiss-Cut için yüksek basınç: Taşıyıcı kağıdı kesebilir (önerilen F 8–16).",
+                    });
+                  }
+                  if (nonBlade) {
+                    warnings.push({
+                      tone: "info",
+                      text: "Çizim / kabartma ucunda bıçak ofseti ve overcut otomatik devre dışıdır.",
+                    });
+                  }
+
+                  const hasWarn = warnings.some((w) => w.tone === "warn");
+
+                  return (
+                    <div
+                      key={layer.id}
+                      style={{ borderLeftColor: layer.swatchColor }}
+                      className={`rounded-lg border border-l-4 p-2.5 space-y-2 shrink-0 transition-opacity ${
+                        enabled
+                          ? "bg-bg/95 border-border shadow-sm"
+                          : "bg-bg/40 border-border/60 opacity-60"
+                      }`}
+                    >
+                      {/* Başlık Satırı */}
+                      <div className="flex items-center justify-between gap-1.5 min-w-0">
+                        <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                          <input
+                            type="checkbox"
+                            checked={enabled}
+                            onChange={(e) => {
+                              setSilDisabledLayerIds((prev) => {
+                                const next = new Set(prev);
+                                if (e.target.checked) next.delete(layer.id);
+                                else next.add(layer.id);
+                                return next;
+                              });
+                              setSilPreviewOnlyLayerId(null);
+                            }}
+                            className="w-3.5 h-3.5 accent-[var(--lc-accent)] cursor-pointer shrink-0"
+                          />
+                          <span className="px-1 py-0.5 rounded bg-surface border border-border font-mono font-bold text-[10px] text-text shrink-0">
+                            #{idx + 1}
+                          </span>
+                          <span
+                            className="w-3 h-3 rounded-sm border border-black/25 shrink-0"
+                            style={{ backgroundColor: layer.swatchColor }}
+                          />
+                          <span className="text-[12px] font-bold text-text truncate">
+                            {layer.name}
+                          </span>
+                          <span className="px-1.5 py-0.5 rounded-full bg-surface border border-border text-[9.5px] font-medium text-muted shrink-0">
+                            {roleLabel} · {count}
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-0.5 shrink-0">
+                          <button
+                            type="button"
+                            disabled={idx === 0}
+                            title="Yukarı taşı"
+                            onClick={() => {
+                              reorderLayer(layer.id, "up");
+                            }}
+                            className="h-6 w-6 rounded border border-border bg-panel hover:border-accent flex items-center justify-center text-text disabled:opacity-30"
+                          >
+                            <ArrowUp className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={idx === queueLayers.length - 1}
+                            title="Aşağı taşı"
+                            onClick={() => {
+                              reorderLayer(layer.id, "down");
+                            }}
+                            className="h-6 w-6 rounded border border-border bg-panel hover:border-accent flex items-center justify-center text-text disabled:opacity-30"
+                          >
+                            <ArrowDown className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSendCollapsedLayerIds((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(layer.id)) next.delete(layer.id);
+                                else next.add(layer.id);
+                                return next;
+                              });
+                            }}
+                            title={isCardCollapsed ? "Katman ayarlarını aç" : "Katman ayarlarını daralt"}
+                            className="h-6 w-6 rounded border border-border bg-panel hover:border-accent flex items-center justify-center text-muted hover:text-text"
+                          >
+                            {isCardCollapsed ? (
+                              <ChevronRight className="w-3.5 h-3.5" />
+                            ) : (
+                              <ChevronDown className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Kompakt Özet Şeridi (Her zaman görünür) */}
+                      <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-muted">
+                        <span className="font-mono text-text/90">
+                          Yuva {holder} · {getSilToolLabel(toolKind)}
+                          {autoDepthActive ? ` D${depthVal}` : ""} · F{forceVal} · S{speedVal} · {passesVal}×
+                        </span>
+                        {dryOp && (
+                          <span className="px-1.5 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/40 font-mono text-[9.5px] text-emerald-700 font-medium">
+                            {dryOp.pathCount} yol
+                          </span>
+                        )}
+                        {!enabled && (
+                          <span className="px-1.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/40 text-[9.5px] text-amber-700 font-medium">
+                            Atlanacak
+                          </span>
+                        )}
+                        {hasWarn && (
+                          <span
+                            title={warnings.filter((w) => w.tone === "warn").map((w) => w.text).join(" ")}
+                            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/40 text-[9.5px] text-amber-700 font-medium"
+                          >
+                            <AlertTriangle className="w-2.5 h-2.5" />
+                            Uyarı
+                          </span>
+                        )}
+                      </div>
+
+                      {/* Detaylı Ayarlar */}
+                      {!isCardCollapsed && (
+                        <>
+                          <div className="flex items-center gap-1.5 pt-1 border-t border-border/60">
+                            <select
+                              value=""
+                              onChange={(e) => {
+                                const pid = e.target.value;
+                                if (!pid) return;
+                                const pr = mediaPresets.find((p) => p.id === pid);
+                                const cm = customMaterials.find((m) => m.id === pid);
+                                if (pr) {
+                                  updateLayer(layer.id, {
+                                    vinylToolHolder: pr.toolHolder,
+                                    vinylToolKind: pr.toolKind as SilhouetteToolKind,
+                                    vinylAutobladeDepth: pr.autobladeDepth,
+                                    vinylForce: pr.force,
+                                    vinylSpeed: pr.speed,
+                                    passes: Math.max(1, pr.passes),
+                                  });
+                                  pushToast("success", `"${layer.name}" ← ${pr.name} (F${pr.force} / S${pr.speed})`);
+                                } else if (cm) {
+                                  updateLayer(layer.id, {
+                                    vinylForce: cm.force,
+                                    vinylSpeed: cm.speed,
+                                  });
+                                  pushToast("success", `"${layer.name}" ← ${cm.name} (F${cm.force} / S${cm.speed})`);
+                                }
+                              }}
+                              className="flex-1 min-w-0 h-7 rounded-md bg-panel border border-border hover:border-accent px-2 text-[10.5px] text-text"
+                            >
+                              <option value="">Reçete Uygula…</option>
+                              {groupedMediaPresets.map(([category, items]) => (
+                                <optgroup key={category} label={category}>
+                                  {items.map((p) => (
+                                    <option key={p.id} value={p.id}>
+                                      {p.name} (F{p.force}/S{p.speed})
+                                    </option>
+                                  ))}
+                                </optgroup>
+                              ))}
+                              {customMaterials.length > 0 && (
+                                <optgroup label="Özel Reçetelerim">
+                                  {customMaterials.map((m) => (
+                                    <option key={m.id} value={m.id}>
+                                      ★ {m.name} (F{m.force}/S{m.speed})
+                                    </option>
+                                  ))}
+                                </optgroup>
+                              )}
+                            </select>
+
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => {
+                                setSilPreviewOnlyLayerId(layer.id);
+                                setSilViewMode("visual");
+                                setSilDryRunError(null);
+                                const seq = ++silDryRunSeqRef.current;
+                                setBusy(true);
+                                setSilDryRunRefreshing(true);
+                                void tauriApi
+                                  .buildSilhouetteDryRun(currentSilReq(layer.id))
+                                  .then((res) => {
+                                    if (silDryRunSeqRef.current !== seq) return;
+                                    setSilDryRun(res);
+                                    setSilDryRunError(null);
+                                    pushToast(
+                                      "success",
+                                      `Katman doğrulandı (${layer.name}): ${res.pathCount} yol, ${res.totalCutLengthMm.toFixed(1)} mm.`,
+                                    );
+                                  })
+                                  .catch((err) => {
+                                    if (silDryRunSeqRef.current !== seq) return;
+                                    const msg = errorToText(err);
+                                    setSilDryRunError(msg);
+                                    pushToast("error", msg);
+                                  })
+                                  .finally(() => {
+                                    if (silDryRunSeqRef.current === seq) {
+                                      setSilDryRunRefreshing(false);
+                                    }
+                                    setBusy(false);
+                                  });
+                              }}
+                              title="Yalnızca bu katmanı doğrula / önizle"
+                              className="h-7 px-2 rounded-md border border-accent/50 bg-accent/10 hover:bg-accent/20 text-accent text-[10.5px] font-semibold whitespace-nowrap shrink-0 disabled:opacity-40"
+                            >
+                              Sadece Önizle
+                            </button>
+                          </div>
+
+                          {/* 2×3 Parametre Izgarası */}
+                          <div className="grid grid-cols-2 gap-2 pt-0.5">
+                            <label className="space-y-1">
+                              <span className="text-[10.5px] font-medium text-muted block">
+                                Takım Yuvası
+                              </span>
+                              <select
+                                value={holder}
+                                onChange={(e) => {
+                                  updateLayer(layer.id, {
+                                    vinylToolHolder: Number(e.target.value) as 1 | 2,
+                                  });
+                                }}
+                                className="w-full h-7 rounded-md bg-panel border border-border px-2 text-[11px] text-text"
+                              >
+                                <option value={1}>Yuva 1 (Ana)</option>
+                                <option value={2}>Yuva 2 (İkincil)</option>
+                              </select>
+                            </label>
+
+                            <label className="space-y-1">
+                              <span className="text-[10.5px] font-medium text-muted block">
+                                Takım / Uç Türü
+                              </span>
+                              <select
+                                value={toolKind}
+                                onChange={(e) => {
+                                  updateLayer(layer.id, {
+                                    vinylToolKind: e.target.value as SilhouetteToolKind,
+                                  });
+                                }}
+                                className="w-full h-7 rounded-md bg-panel border border-border px-2 text-[11px] text-text"
+                              >
+                                {SIL_TOOL_OPTIONS.map((opt) => (
+                                  <option key={opt.id} value={opt.id}>
+                                    {opt.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+
+                            <div className="space-y-1">
+                              <span className="text-[10.5px] font-medium text-muted block">
+                                Bıçak Derinliği (0–10)
+                              </span>
+                              {autoDepthActive ? (
+                                <>
+                                  <NumericInput
+                                    min={0}
+                                    max={10}
+                                    value={depthVal}
+                                    onChange={(v) => {
+                                      updateLayer(layer.id, {
+                                        vinylAutobladeDepth: Math.max(0, Math.min(10, Math.round(v))),
+                                      });
+                                    }}
+                                    className="w-full h-7 rounded-md bg-panel border border-border px-2 font-mono text-[11px] text-text"
+                                  />
+                                  <div className="h-1 rounded-full bg-surface overflow-hidden">
+                                    <div
+                                      className="h-full bg-accent transition-all"
+                                      style={{ width: `${(depthVal / 10) * 100}%` }}
+                                    />
+                                  </div>
+                                </>
+                              ) : (
+                                <div className="w-full h-7 rounded-md bg-surface/70 border border-border/70 px-2 flex items-center text-[10.5px] text-muted">
+                                  {nonBlade ? "Uygulanmaz" : "Manuel Bıçak"}
+                                </div>
+                              )}
+                            </div>
+
+                            <label className="space-y-1">
+                              <span className="text-[10.5px] font-medium text-muted block">
+                                Basınç / Force (1–40)
+                              </span>
+                              <NumericInput
+                                min={1}
+                                max={40}
+                                value={forceVal}
+                                onChange={(v) => {
+                                  updateLayer(layer.id, { vinylForce: Math.round(v) });
+                                }}
+                                className="w-full h-7 rounded-md bg-panel border border-border px-2 font-mono text-[11px] text-text"
+                              />
+                              <div className="h-1 rounded-full bg-surface overflow-hidden">
+                                <div
+                                  className={`h-full transition-all ${forceBarColor}`}
+                                  style={{ width: `${(forceVal / 40) * 100}%` }}
+                                />
+                              </div>
+                            </label>
+
+                            <label className="space-y-1">
+                              <span className="text-[10.5px] font-medium text-muted block">
+                                Hız / Speed (1–30)
+                              </span>
+                              <NumericInput
+                                min={1}
+                                max={30}
+                                value={speedVal}
+                                onChange={(v) => {
+                                  updateLayer(layer.id, { vinylSpeed: Math.round(v) });
+                                }}
+                                className="w-full h-7 rounded-md bg-panel border border-border px-2 font-mono text-[11px] text-text"
+                              />
+                              <span className="text-[9.5px] text-muted block">
+                                {getSilSpeedHint(speedVal)}
+                              </span>
+                            </label>
+
+                            <label className="space-y-1">
+                              <span className="text-[10.5px] font-medium text-muted block">
+                                Paso / Geçiş (1–10)
+                              </span>
+                              <NumericInput
+                                min={1}
+                                max={10}
+                                value={passesVal}
+                                onChange={(v) => {
+                                  updateLayer(layer.id, { passes: Math.max(1, Math.round(v)) });
+                                }}
+                                className="w-full h-7 rounded-md bg-panel border border-border px-2 font-mono text-[11px] text-text"
+                              />
+                              <span className="text-[9.5px] text-muted block">
+                                {passesVal > 1 ? `${passesVal}× tekrar` : "Tek geçiş"}
+                              </span>
+                            </label>
+                          </div>
+
+                          {warnings.length > 0 && (
+                            <div className="space-y-1 pt-1">
+                              {warnings.map((w, wi) => (
+                                <div
+                                  key={wi}
+                                  className={`flex items-start gap-1.5 px-2 py-1 rounded-md border text-[10px] font-medium leading-snug ${
+                                    w.tone === "warn"
+                                      ? "border-amber-500/50 bg-amber-500/10 text-amber-700"
+                                      : "border-accent/40 bg-accent/10 text-accent"
+                                  }`}
+                                >
+                                  {w.tone === "warn" ? (
+                                    <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" />
+                                  ) : (
+                                    <Info className="w-3 h-3 shrink-0 mt-0.5" />
+                                  )}
+                                  <span>{w.text}</span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            );
+          };
+
+          const renderFloatingLayersCard = () => (
+            <DockablePanelCard
+              key="send-layers-float"
+              id="layers"
+              title="Katmanlar"
+              icon={<Layers className="w-3.5 h-3.5 text-accent" />}
+              badge={`${enabledLayers.length}/${queueLayers.length} · ${totalActiveShapes} nesne`}
+              cardClass="border-border bg-panel"
+              floatWidthClass="w-[420px]"
+              dockTooltip="Sütuna geri sabitle"
+              collapsed={sendPanelCollapsed.layers}
+              onToggleCollapse={() => toggleSendPanelCollapse("layers")}
+              floating={sendPanelFloating.layers}
+              onToggleFloat={() => toggleSendPanelFloat("layers")}
+              position={sendPanelPos.layers}
+              onMovePosition={(pos) => moveSendPanelPos("layers", pos)}
+              zIndex={sendPanelZ.layers}
+              onFocusFloat={() => focusSendPanel("layers")}
+              headerRight={
+                <button
+                  type="button"
+                  disabled={queueLayers.length === 0}
+                  onClick={() => {
+                    if (allLayersCollapsed) {
+                      setSendCollapsedLayerIds(new Set());
+                      setSendLayersCompact(false);
+                    } else {
+                      setSendCollapsedLayerIds(new Set(queueLayers.map((l) => l.id)));
+                      setSendLayersCompact(true);
+                    }
+                  }}
+                  title={allLayersCollapsed || sendLayersCompact ? "Tüm katmanları genişlet" : "Tüm katmanları daralt (Kompakt)"}
+                  className="h-5 w-5 rounded border border-border bg-panel hover:border-accent flex items-center justify-center text-muted hover:text-text disabled:opacity-40"
+                >
+                  <ChevronsUpDown className="w-3 h-3" />
+                </button>
+              }
+            >
+              <div className="space-y-2.5 text-xs">
+                <div className="-mx-3 -mt-3 mb-2">{renderLayersBulkBar()}</div>
+                {renderLayersBody()}
+              </div>
+            </DockablePanelCard>
+          );
+
+          const hasDockedDeviceMiddle = !sendPanelFloating.device || !sendPanelFloating.media;
+          const showDeviceColumn =
+            !sendColHidden.device_send && (hasDockedDeviceMiddle || !sendPanelFloating.actions);
+          const showLayersColumn = !sendColHidden.layers && !sendPanelFloating.layers;
+
+          return (
+            <div className="flex-1 flex min-h-0 overflow-hidden bg-bg divide-x divide-border">
+              {sendColOrder.map((colId) => {
+                const dropHighlight =
+                  dragOverSendCol === colId ? "ring-2 ring-inset ring-accent/60" : "";
+
+                if (colId === "device_send") {
+                  if (!showDeviceColumn) return null;
+                  return (
+                    <div
+                      key="col-device-send"
+                      {...makeColDragProps("device_send")}
+                      className={`w-[320px] xl:w-[340px] shrink-0 flex flex-col min-h-0 bg-panel/60 ${dropHighlight}`}
+                    >
+                      <div
+                        {...makeHeaderDragProps("device_send")}
+                        title="Sürükleyerek sütun sırasını değiştir"
+                        className="h-9 px-2.5 border-b border-border bg-panel-alt flex items-center justify-between gap-1.5 shrink-0 cursor-grab active:cursor-grabbing select-none"
+                      >
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <GripVertical className="w-3.5 h-3.5 text-muted shrink-0" />
+                          <Plug className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                          <span className="text-[11px] font-bold text-text truncate">
+                            Cihaz &amp; Gönderim
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-0.5 shrink-0">
+                          {renderColMoveButtons("device_send")}
+                          <button
+                            type="button"
+                            onClick={() => setSendColHidden((prev) => ({ ...prev, device_send: true }))}
+                            title="Sütunu gizle"
+                            className="h-5 w-5 rounded border border-transparent hover:border-border hover:bg-panel flex items-center justify-center text-muted hover:text-text"
+                          >
+                            <EyeOff className="w-3 h-3" />
+                          </button>
+                        </div>
+                      </div>
+
+                      {hasDockedDeviceMiddle ? (
+                        <div className="flex-1 min-h-0 overflow-y-auto p-2.5 space-y-2.5 text-xs">
+                          {!sendPanelFloating.device && renderDeviceCard()}
+                          {!sendPanelFloating.media && renderMediaCard()}
+                        </div>
+                      ) : (
+                        <div className="flex-1 min-h-0" />
+                      )}
+
+                      {!sendPanelFloating.actions && (
+                        <div className="shrink-0 border-t border-border bg-panel p-2.5 text-xs">
+                          {renderActionsCard()}
+                        </div>
+                      )}
+                    </div>
+                  );
+                }
+
+                if (colId === "preview") {
+                  return (
+                    <div
+                      key="col-preview"
+                      {...makeColDragProps("preview")}
+                      className={`flex-1 min-w-[320px] flex flex-col min-h-0 bg-bg ${dropHighlight}`}
+                    >
+                      <div
+                        {...makeHeaderDragProps("preview")}
+                        title="Sürükleyerek sütun sırasını değiştir"
+                        className="h-9 px-3 border-b border-border bg-panel-alt flex items-center justify-between gap-2 shrink-0 cursor-grab active:cursor-grabbing select-none"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <GripVertical className="w-3.5 h-3.5 text-muted shrink-0" />
+                          <span className="text-[11px] font-bold text-text truncate">
+                            Dikey Önizleme
+                          </span>
+                          {silDryRun && (
+                            <span className="px-2 py-0.5 rounded-full bg-accent/15 text-accent text-[10px] font-mono font-semibold whitespace-nowrap shrink-0">
+                              {silDryRun.pathCount} yol · {silDryRun.totalCutLengthMm.toFixed(1)} mm
+                            </span>
+                          )}
+                          {silDryRunRefreshing && (
+                            <span className="px-2 py-0.5 rounded-full bg-purple-500/15 text-purple-700 text-[10px] font-medium whitespace-nowrap shrink-0 animate-pulse">
+                              Güncelleniyor…
+                            </span>
+                          )}
+                          {silPreviewOnlyLayerId && (
+                            <button
+                              type="button"
+                              onClick={() => setSilPreviewOnlyLayerId(null)}
+                              title="Tüm aktif katmanları göster"
+                              className="h-5 px-2 rounded-full border border-accent/40 bg-accent/10 hover:bg-accent/20 text-accent text-[10px] font-medium flex items-center gap-1 whitespace-nowrap shrink-0"
+                            >
+                              <span>
+                                Tek Katman: {layers.find((l) => l.id === silPreviewOnlyLayerId)?.name ?? silPreviewOnlyLayerId}
+                              </span>
+                              <X className="w-2.5 h-2.5" />
+                            </button>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <div className="flex rounded-md overflow-hidden border border-border bg-bg text-[10.5px]">
+                            <button
+                              type="button"
+                              onClick={() => setSilViewMode("visual")}
+                              className={`h-6 px-2 transition-colors ${
+                                silViewMode === "visual"
+                                  ? "bg-purple-600 text-white font-semibold"
+                                  : "text-muted hover:text-text"
+                              }`}
+                            >
+                              Görsel
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setSilViewMode("commands")}
+                              className={`h-6 px-2 border-l border-border transition-colors whitespace-nowrap ${
+                                silViewMode === "commands"
+                                  ? "bg-purple-600 text-white font-semibold"
+                                  : "text-muted hover:text-text"
+                              }`}
+                            >
+                              Operasyon &amp; GP-GL
+                            </button>
+                          </div>
+                          {renderColMoveButtons("preview")}
+                        </div>
+                      </div>
+
+                      <div className="flex-1 min-h-0 p-3 flex flex-col gap-2 overflow-hidden text-xs">
+                        {cameoSyncedShapes && (
+                          <div className="p-2.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 flex items-center justify-between gap-2 text-[11px] text-text shrink-0">
+                            <span>Print &amp; Cut özel yerleşimi aktif ({cameoSyncedShapes.length} parça).</span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const before = captureSnapshot();
+                                const after = captureSnapshot({ cameoSyncedShapes: null });
+                                recordHistory("Cameo yerleşim kilidini kaldır", before, after, false);
+                                setCameoSyncedShapes(null);
+                                setSilPreviewOnlyLayerId(null);
+                              }}
+                              className="px-2 py-0.5 rounded border border-emerald-500/40 bg-panel text-[10px] text-text hover:border-emerald-400 shrink-0"
+                            >
+                              Orijinal Tuvale Dön
+                            </button>
+                          </div>
+                        )}
+
+                        {silDryRunError && (
+                          <div className="p-2 rounded border border-rose-500/50 bg-rose-500/10 text-rose-700 text-[11px] font-medium shrink-0">
+                            {silDryRunError}
+                          </div>
+                        )}
+
+                        {!silDryRun ? (
+                          <div className="flex-1 min-h-0 rounded-xl border border-dashed border-border bg-panel/40 flex items-center justify-center text-muted text-center p-6 leading-relaxed">
+                            <div>
+                              {silDryRunRefreshing ? (
+                                <p className="font-medium text-text">Önizleme güncelleniyor…</p>
+                              ) : queueLayers.length === 0 ? (
+                                <p className="font-medium text-text">Tuvalde kesilebilir vektör şekil bulunamadı.</p>
+                              ) : enabledLayers.length === 0 ? (
+                                <p className="font-medium text-text">
+                                  Tüm katmanlar kapalı. Önizleme için Katmanlar panelinden en az bir katmanı açın.
+                                </p>
+                              ) : (
+                                <>
+                                  <p className="font-medium text-text mb-1">Henüz doğrulama / önizleme yapılmadı</p>
+                                  <p className="text-[11px]">
+                                    &ldquo;Doğrula / Dry-Run&rdquo; butonuna tıklayarak katman planını,
+                                    kesim yollarını ve GP-GL komutlarını görebilirsiniz.
+                                    <br />
+                                    Donanım olmadan &ldquo;Sanal CAMEO 5 Alpha (Simülatör)&rdquo; ile tüm akışı test edebilirsiniz.
+                                  </p>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        ) : (
+                          <>
+                            {silDryRun.warnings.length > 0 && (
+                              <div className="shrink-0 max-h-24 overflow-y-auto space-y-1">
+                                {silDryRun.warnings.map((w, i) => (
+                                  <div key={i} className="p-2 rounded border border-amber-500/50 bg-amber-500/10 text-amber-700 text-[11px] font-medium">
+                                    {w}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                            {silViewMode === "visual" ? (
+                              <SilhouettePreviewCanvas
+                                dryRun={silDryRun}
+                                liveProgress={silLiveProgress}
+                                expanded={silPreviewExpanded}
+                                onToggleExpand={() => setSilPreviewExpanded((v) => !v)}
+                                onCancelSend={() => {
+                                  void tauriApi.cancelSilhouetteJob().catch(() => { });
+                                }}
+                              />
+                            ) : (
+                              <>
+                                <div className="rounded border border-border bg-panel overflow-auto shrink-0 max-h-48">
+                                  <table className="w-full text-[10px] font-mono">
+                                    <thead className="bg-bg text-muted border-b border-border sticky top-0">
+                                      <tr>
+                                        <th className="text-left px-2 py-1">Katman</th>
+                                        <th className="px-2 py-1">Yuva</th>
+                                        <th className="px-2 py-1">Takım</th>
+                                        <th className="px-2 py-1">Derinlik</th>
+                                        <th className="px-2 py-1">F / S</th>
+                                        <th className="px-2 py-1">Paso</th>
+                                        <th className="text-right px-2 py-1">Yol</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-border/40">
+                                      {silDryRun.operations.map((op) => (
+                                        <tr key={op.layerId}>
+                                          <td className="px-2 py-1 text-text">{op.layerName}</td>
+                                          <td className="text-center px-2 py-1">Tool {op.toolHolder}</td>
+                                          <td className="text-center px-2 py-1">{op.toolKind}</td>
+                                          <td className="text-center px-2 py-1">{op.autobladeDepth >= 0 ? op.autobladeDepth : "Man"}</td>
+                                          <td className="text-center px-2 py-1">{op.force} / {op.speed}</td>
+                                          <td className="text-center px-2 py-1">{op.passes}×</td>
+                                          <td className="text-right px-2 py-1">{op.pathCount}</td>
+                                        </tr>
+                                      ))}
+                                    </tbody>
+                                  </table>
+                                </div>
+                                <pre className="flex-1 min-h-0 overflow-auto p-2 rounded border border-border bg-[#0d1015] text-slate-200 text-[10px] font-mono leading-relaxed">
+                                  {silDryRun.previewCommands.join("\n")}
+                                  {silDryRun.commandCount > silDryRun.previewCommands.length
+                                    ? `\n… (+${silDryRun.commandCount - silDryRun.previewCommands.length} komut daha)`
+                                    : ""}
+                                </pre>
+                              </>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  );
+                }
+
+                if (!showLayersColumn) return null;
+                return (
+                  <div
+                    key="col-layers"
+                    {...makeColDragProps("layers")}
+                    className={`w-[370px] xl:w-[410px] shrink-0 flex flex-col min-h-0 bg-panel/60 text-xs ${dropHighlight}`}
+                  >
+                    <div
+                      {...makeHeaderDragProps("layers")}
+                      title="Sürükleyerek sütun sırasını değiştir"
+                      className="h-9 px-2.5 border-b border-border bg-panel-alt flex items-center justify-between gap-1.5 shrink-0 cursor-grab active:cursor-grabbing select-none"
+                    >
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <GripVertical className="w-3.5 h-3.5 text-muted shrink-0" />
+                        <Layers className="w-3.5 h-3.5 text-accent shrink-0" />
+                        <span className="text-[11px] font-bold text-text truncate">
+                          Katmanlar
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded-full bg-accent/15 text-accent text-[10px] font-mono font-semibold shrink-0 whitespace-nowrap">
+                          {enabledLayers.length}/{queueLayers.length} · {totalActiveShapes} nesne
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-0.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={queueLayers.length === 0}
+                          onClick={() => {
+                            if (allLayersCollapsed) {
+                              setSendCollapsedLayerIds(new Set());
+                              setSendLayersCompact(false);
+                            } else {
+                              setSendCollapsedLayerIds(new Set(queueLayers.map((l) => l.id)));
+                              setSendLayersCompact(true);
+                            }
+                          }}
+                          title={allLayersCollapsed || sendLayersCompact ? "Tüm katmanları genişlet" : "Tüm katmanları daralt (Kompakt)"}
+                          className="h-5 w-5 rounded border border-transparent hover:border-border hover:bg-panel flex items-center justify-center text-muted hover:text-text disabled:opacity-35"
+                        >
+                          <ChevronsUpDown className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => toggleSendPanelFloat("layers")}
+                          title="Katman panelini yüzen pencere olarak ayır"
+                          className="h-5 w-5 rounded border border-transparent hover:border-border hover:bg-panel flex items-center justify-center text-muted hover:text-accent"
+                        >
+                          <PictureInPicture2 className="w-3 h-3" />
+                        </button>
+                        {renderColMoveButtons("layers")}
+                        <button
+                          type="button"
+                          onClick={() => setSendColHidden((prev) => ({ ...prev, layers: true }))}
+                          title="Sütunu gizle"
+                          className="h-5 w-5 rounded border border-transparent hover:border-border hover:bg-panel flex items-center justify-center text-muted hover:text-text"
+                        >
+                          <EyeOff className="w-3 h-3" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {renderLayersBulkBar()}
+
+                    <div className="flex-1 min-h-0 overflow-y-auto p-2.5">
+                      {renderLayersBody()}
+                    </div>
+                  </div>
+                );
+              })}
+
+              {sendPanelFloating.device && renderDeviceCard()}
+              {sendPanelFloating.media && renderMediaCard()}
+              {sendPanelFloating.actions && renderActionsCard()}
+              {sendPanelFloating.layers && renderFloatingLayersCard()}
+            </div>
+          );
+        })()}
       </div>
     </div>
   );

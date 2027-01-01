@@ -226,6 +226,16 @@ fn parse_hex_color_with_alpha(hex: &str, opacity: f32) -> Color {
     )
 }
 
+fn normalize_print_stroke_color(hex: &str) -> String {
+    let c = parse_hex_color(hex);
+    let lum = 0.2126 * c.red() + 0.7152 * c.green() + 0.0722 * c.blue();
+    if lum > 0.78 {
+        "#111827".to_string()
+    } else {
+        hex.to_string()
+    }
+}
+
 fn rgba_to_premul_pixmap(img: &RgbaImage, mirror_x: bool, mirror_y: bool) -> Option<Pixmap> {
     let sw = img.width();
     let sh = img.height();
@@ -565,9 +575,11 @@ fn prepare_sheet(req: &PrintSheetRequest, build_data_urls: bool) -> Result<Prepa
             });
             continue;
         }
-        let color = layer
-            .map(|l| l.color.clone())
-            .unwrap_or_else(|| "#111827".to_string());
+        let color = normalize_print_stroke_color(
+            layer
+                .map(|l| l.color.as_str())
+                .unwrap_or("#111827"),
+        );
         let mut polys = Vec::new();
         for (pts, closed, _) in shape_to_polylines_with_flags(shape) {
             if pts.len() < 2 {
@@ -745,7 +757,12 @@ fn prepare_sheet(req: &PrintSheetRequest, build_data_urls: bool) -> Result<Prepa
         final_x1 = final_x1.max(s_max_x);
         final_y1 = final_y1.max(s_max_y);
 
-        let emit_vec_bleed = bleed > 0.05 && placed_images.is_empty();
+        let emit_vec_bleed = bleed > 0.05 && req.pixel_bleed_enabled && has_active_fill(&group.fill_style);
+        let bleed_color = group
+            .fill_style
+            .as_ref()
+            .and_then(|fs| fs.color_hex.clone())
+            .unwrap_or_else(|| group.color.clone());
         let mut shape_paths = Vec::with_capacity(page_polys.len());
         let mut shape_bleeds = Vec::new();
         let mut item_subpaths = Vec::with_capacity(page_polys.len());
@@ -759,7 +776,7 @@ fn prepare_sheet(req: &PrintSheetRequest, build_data_urls: bool) -> Result<Prepa
                 if let Ok(expanded) = offset_vector_paths(&[sp], bleed, "round", true, false) {
                     for ep in expanded {
                         if ep.points.len() >= 3 {
-                            bleed_items.push((group.color.clone(), ep.points.clone()));
+                            bleed_items.push((bleed_color.clone(), ep.points.clone()));
                             shape_bleeds.push(ep);
                         }
                     }
@@ -1005,13 +1022,13 @@ pub fn generate_print_cut_sheet(req: &PrintSheetRequest) -> Result<PrintSheetOut
                     svg.push_str(&format!(
                         "    <path {fill_attr} fill-rule=\"evenodd\" {stroke_attr} d=\"{closed_d}\"/>\n"
                     ));
-                } else if show_cut_lines {
+                } else if !req.hide_cut_lines_on_print {
                     svg.push_str(&format!(
-                        "    <path fill=\"{esc}\" fill-rule=\"evenodd\" stroke=\"#111827\" stroke-width=\"0.12\" d=\"{closed_d}\"/>\n"
+                        "    <path fill=\"none\" stroke=\"{esc}\" stroke-width=\"0.25\" d=\"{closed_d}\"/>\n"
                     ));
                 }
             }
-            if show_cut_lines && !open_d.is_empty() {
+            if !req.hide_cut_lines_on_print && !open_d.is_empty() {
                 svg.push_str(&format!(
                     "    <path fill=\"none\" stroke=\"{esc}\" stroke-width=\"0.3\" d=\"{open_d}\"/>\n"
                 ));
@@ -1147,9 +1164,7 @@ fn render_print_sheet_pixmap(req: &PrintSheetRequest, dpi: u32) -> Result<(Pixma
         }
     }
 
-    // 3. Şekil içi görsel dolgular (her zaman basılır) + kesim çizgileri (hide_cut_lines_on_print durumuna göre)
-    let show_cut_lines = !req.hide_cut_lines_on_print || sheet.placed_images.is_empty();
-    let has_any_fill = sheet.art_items.iter().any(|it| has_active_fill(&it.fill_style));
+    // 3. Şekil içi görsel dolgular (her zaman basılır) + içi boş şekillerde yalnızca kontur (hide_cut_lines_on_print kapalıysa)
     let mut pattern_cache: HashMap<String, Pixmap> = HashMap::new();
 
     for item in &sheet.art_items {
@@ -1281,23 +1296,10 @@ fn render_print_sheet_pixmap(req: &PrintSheetRequest, dpi: u32) -> Result<(Pixma
                     _ => {}
                 }
             }
-        } else if show_cut_lines && !has_any_fill {
-            if let Some(path) = &closed_path {
-                let mut paint = Paint::default();
-                paint.set_color(parse_hex_color(&item.color));
-                paint.anti_alias = true;
-                pixmap.fill_path(path, &paint, FillRule::EvenOdd, tf, None);
-            }
         }
 
-        if show_cut_lines {
+        if !req.hide_cut_lines_on_print && !has_active_fill(&item.fill_style) {
             for (pts, closed) in &item.subpaths {
-                if *closed && has_active_fill(&item.fill_style) {
-                    continue;
-                }
-                if *closed {
-                    continue;
-                }
                 let mut pb = PathBuilder::new();
                 for (i, &[x, y]) in pts.iter().enumerate() {
                     if i == 0 {
@@ -1306,12 +1308,15 @@ fn render_print_sheet_pixmap(req: &PrintSheetRequest, dpi: u32) -> Result<(Pixma
                         pb.line_to(x as f32, y as f32);
                     }
                 }
+                if *closed {
+                    pb.close();
+                }
                 if let Some(path) = pb.finish() {
                     let mut paint = Paint::default();
                     paint.set_color(parse_hex_color(&item.color));
                     paint.anti_alias = true;
                     let stroke = Stroke {
-                        width: 0.3,
+                        width: 0.25,
                         ..Stroke::default()
                     };
                     pixmap.stroke_path(&path, &paint, &stroke, tf, None);
@@ -1634,12 +1639,45 @@ mod tests {
 
     #[test]
     fn emits_a4_print_cut_svg_with_bleed_and_three_corner_marks() {
-        let out = generate_print_cut_sheet(&sample_req(false, 1.5)).expect("print sheet");
+        let mut req = sample_req(false, 1.5);
+        if let CanvasShape::Rect { fill_style, .. } = &mut req.shapes[0] {
+            *fill_style = Some(ShapeFillStyle {
+                kind: "solid".into(),
+                color_hex: Some("#7C3AED".into()),
+                ..Default::default()
+            });
+        }
+        let out = generate_print_cut_sheet(&req).expect("print sheet");
         assert_eq!(out.mark_count, 5);
         assert!(out.bleed_path_count >= 1);
         assert!(out.svg_content.contains("width=\"210.00mm\" height=\"297.00mm\""));
         assert!(out.svg_content.contains("<g id=\"registration-marks\""));
         assert!(out.svg_content.contains("<g id=\"bleed\""));
+    }
+
+    #[test]
+    fn hollow_shape_stays_unfilled_on_print_sheet() {
+        for hide_cut in [false, true] {
+            let mut req = sample_req(false, 1.5);
+            req.hide_cut_lines_on_print = hide_cut;
+            let out = generate_print_cut_sheet(&req).expect("hollow svg");
+            assert_eq!(out.bleed_path_count, 0, "hollow shape must not emit vector bleed");
+            if hide_cut {
+                assert!(!out.svg_content.contains("<path "));
+            } else {
+                assert!(out.svg_content.contains("fill=\"none\""));
+            }
+
+            let (pixmap, _, _) = render_print_sheet_pixmap(&req, 96).expect("hollow pixmap");
+            let cx = pixmap.width() / 2;
+            let cy = pixmap.height() / 2;
+            let idx = ((cy * pixmap.width() + cx) * 4) as usize;
+            assert_eq!(
+                &pixmap.data()[idx..idx + 4],
+                &[255, 255, 255, 255],
+                "center of hollow rect must stay pure white (hide_cut={hide_cut})"
+            );
+        }
     }
 
     #[test]
