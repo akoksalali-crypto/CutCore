@@ -19,3 +19,6 @@ Thumbs.db
 *.local
 .env
 .env.*
+
+# Large local sample projects
+samples/
