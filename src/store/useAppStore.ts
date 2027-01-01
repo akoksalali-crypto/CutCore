@@ -65,6 +65,22 @@ import {
   saveWorkspaceMaterial,
   type WorkspaceMaterial,
 } from "../utils/workspaceMaterial";
+import {
+  findCuttingMatPreset,
+  loadCuttingMatPrefs,
+  saveCuttingMatPrefs,
+} from "../utils/cuttingMatVisual";
+import {
+  DEFAULT_REGISTRATION_MARK_SETTINGS,
+  loadRegistrationMarkSettings,
+  sanitizeRegistrationMarkSettings,
+  saveRegistrationMarkSettings,
+  type RegistrationMarkSettings,
+} from "../utils/registrationMarks";
+import {
+  groupPolylinesIntoGlyphComponents,
+  rebuildAttachedTextShape,
+} from "../utils/textOnPath";
 import type {
   AlignKind,
   AppSettings,
@@ -101,6 +117,7 @@ import type {
   ToolMode,
   ToolbarId,
   ToolbarLayoutItem,
+  VectorShape,
   VectorSubpath,
   WorkspaceLayout,
 } from "../types";
@@ -504,8 +521,12 @@ interface AppState {
   materialLibraryModalOpen: boolean;
   materials: MaterialPreset[];
   workspaceMaterial: WorkspaceMaterial;
+  cuttingMatId: string;
+  showCuttingMat: boolean;
+  registrationMarks: RegistrationMarkSettings;
   materialPreviewMode: boolean;
   materialPreviewFlipH: boolean;
+  patternPanMode: boolean;
   shapes: CanvasShape[];
   selectedShapeId: string | null;
   selectedShapeIds: string[];
@@ -671,8 +692,13 @@ interface AppState {
   openCutSettings: (layerId: string | null) => void;
   setMaterialLibraryModalOpen: (open: boolean) => void;
   setWorkspaceMaterial: (patch: Partial<WorkspaceMaterial>) => void;
+  setCuttingMatId: (id: string) => void;
+  setShowCuttingMat: (show: boolean) => void;
+  setRegistrationMarks: (patch: Partial<RegistrationMarkSettings>) => void;
+  resetRegistrationMarks: () => void;
   setMaterialPreviewMode: (on: boolean) => void;
   setMaterialPreviewFlipH: (flip: boolean) => void;
+  setPatternPanMode: (active: boolean) => void;
   applyMaterialToLayer: (materialId: string, layerId: string) => void;
   addMaterialPreset: (preset: Omit<MaterialPreset, "id">) => void;
   deleteMaterialPreset: (id: string) => void;
@@ -708,18 +734,22 @@ interface AppState {
 
   undo: () => void;
   redo: () => void;
+  cutSelected: () => void;
   copySelected: () => void;
   pasteClipboard: () => void;
+  pasteClipboardInPlace: () => void;
   duplicateSelected: () => void;
   groupSelected: () => void;
   ungroupSelected: () => void;
   toggleLockSelected: () => void;
+  reorderSelectedShapes: (dir: "front" | "forward" | "backward" | "back") => void;
   alignSelected: (kind: AlignKind) => void;
   distributeSelected: (axis: "h" | "v") => void;
   mirrorSelected: (axis: "h" | "v") => void;
   rotateSelected: (degCCW: number) => void;
   filletSelected: (radiusMm: number) => void;
   breakApartSelectedVector: () => void;
+  ungroupTextIntoLetters: (shapeId?: string) => void;
   combineSelectedVectors: () => void;
   replaceSelectedWithVector: (
     polylines: VectorSubpath[],
@@ -735,12 +765,38 @@ interface AppState {
     workWidthMm: number,
     workHeightMm: number,
     workspaceMaterial?: WorkspaceMaterial,
+    cuttingMatId?: string,
+    registrationMarks?: RegistrationMarkSettings,
   ) => void;
 
   addConsoleLog: (direction: ConsoleEntry["direction"], message: string) => void;
   clearConsoleLogs: () => void;
   pushToast: (kind: ToastMessage["kind"], text: string) => void;
   dismissToast: (id: number) => void;
+}
+
+const initialCuttingMatPrefs = loadCuttingMatPrefs();
+
+function resyncTextsAttachedTo(shapes: CanvasShape[], changedIds: Set<string>): CanvasShape[] {
+  if (changedIds.size === 0) return shapes;
+  let anyChanged = false;
+  const next = shapes.map((sh) => {
+    if (
+      sh.type === "vector" &&
+      sh.textMeta?.attachedPathShapeId &&
+      changedIds.has(sh.textMeta.attachedPathShapeId) &&
+      !changedIds.has(sh.id) &&
+      !sh.locked
+    ) {
+      const patch = rebuildAttachedTextShape(sh, shapes);
+      if (patch) {
+        anyChanged = true;
+        return { ...sh, ...patch } as VectorShape;
+      }
+    }
+    return sh;
+  });
+  return anyChanged ? next : shapes;
 }
 
 export const useAppStore = create<AppState>((set, get) => ({
@@ -860,8 +916,12 @@ export const useAppStore = create<AppState>((set, get) => ({
   materialLibraryModalOpen: false,
   materials: initialMaterials,
   workspaceMaterial: loadWorkspaceMaterial(),
+  cuttingMatId: initialCuttingMatPrefs.cuttingMatId,
+  showCuttingMat: initialCuttingMatPrefs.showCuttingMat,
+  registrationMarks: loadRegistrationMarkSettings(),
   materialPreviewMode: false,
   materialPreviewFlipH: false,
+  patternPanMode: false,
   shapes: [],
   selectedShapeId: null,
   selectedShapeIds: [],
@@ -1556,7 +1616,12 @@ export const useAppStore = create<AppState>((set, get) => ({
   setFrameLowPower: (frameLowPower) => set({ frameLowPower }),
   setFrameFirePercent: (frameFirePercent) => set({ frameFirePercent }),
 
-  setActiveTool: (activeTool) => set({ activeTool }),
+  setActiveTool: (activeTool) =>
+    set((s) => ({
+      activeTool,
+      patternPanMode: activeTool === "select" ? s.patternPanMode : false,
+    })),
+  setPatternPanMode: (patternPanMode) => set({ patternPanMode }),
   setActiveLayerId: (activeLayerId) => set({ activeLayerId }),
   setPolygonSides: (polygonSides) =>
     set({ polygonSides: Math.max(3, Math.min(32, Math.round(polygonSides))) }),
@@ -2179,11 +2244,13 @@ export const useAppStore = create<AppState>((set, get) => ({
       const target = s.shapes.find((sh) => sh.id === id);
       if (!target) return s;
       if (target.locked && !("locked" in patch)) return s;
+      const mapped = s.shapes.map((sh) =>
+        sh.id === id ? ({ ...sh, ...patch } as CanvasShape) : sh,
+      );
+      const nextShapes = resyncTextsAttachedTo(mapped, new Set([id]));
       return {
         ...pushHistory(s),
-        shapes: s.shapes.map((sh) =>
-          sh.id === id ? ({ ...sh, ...patch } as CanvasShape) : sh,
-        ),
+        shapes: nextShapes,
         jobSummary: invalidateJob ? null : s.jobSummary,
         jobPreview: invalidateJob ? null : s.jobPreview,
       };
@@ -2194,10 +2261,11 @@ export const useAppStore = create<AppState>((set, get) => ({
       const target = s.shapes.find((sh) => sh.id === id);
       if (!target) return s;
       if (target.locked && !("locked" in patch)) return s;
+      const mapped = s.shapes.map((sh) =>
+        sh.id === id ? ({ ...sh, ...patch } as CanvasShape) : sh,
+      );
       return {
-        shapes: s.shapes.map((sh) =>
-          sh.id === id ? ({ ...sh, ...patch } as CanvasShape) : sh,
-        ),
+        shapes: resyncTextsAttachedTo(mapped, new Set([id])),
       };
     }),
 
@@ -2218,11 +2286,17 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((s) => {
       if (Math.abs(dx) < 1e-4 && Math.abs(dy) < 1e-4) return s;
       const idSet = new Set(s.selectedShapeIds);
+      const changed = new Set<string>();
+      const mapped = s.shapes.map((sh) => {
+        if (idSet.has(sh.id) && !sh.locked) {
+          changed.add(sh.id);
+          return translateShape(sh, dx, dy);
+        }
+        return sh;
+      });
       return {
         ...pushHistory(s),
-        shapes: s.shapes.map((sh) =>
-          idSet.has(sh.id) && !sh.locked ? translateShape(sh, dx, dy) : sh,
-        ),
+        shapes: resyncTextsAttachedTo(mapped, changed),
         jobSummary: null,
         jobPreview: null,
       };
@@ -2278,11 +2352,17 @@ export const useAppStore = create<AppState>((set, get) => ({
         return s;
       }
       const idSet = new Set(s.selectedShapeIds);
+      const changed = new Set<string>();
+      const mapped = s.shapes.map((sh) => {
+        if (idSet.has(sh.id) && !sh.locked) {
+          changed.add(sh.id);
+          return remapShapeBounds(sh, oldBounds, newBounds);
+        }
+        return sh;
+      });
       return {
         ...pushHistory(s),
-        shapes: s.shapes.map((sh) =>
-          idSet.has(sh.id) && !sh.locked ? remapShapeBounds(sh, oldBounds, newBounds) : sh,
-        ),
+        shapes: resyncTextsAttachedTo(mapped, changed),
         jobSummary: null,
         jobPreview: null,
       };
@@ -2297,14 +2377,33 @@ export const useAppStore = create<AppState>((set, get) => ({
         s.pushToast("warning", "Seçili nesneler kilitli; silmek için kilidi açın (Ctrl+L).");
         return s;
       }
+      const deletedIds = new Set<string>();
       for (const sh of s.shapes) {
-        if (idSet.has(sh.id) && !sh.locked && sh.type === "image") {
-          void tauriApi.evictCachedImage(sh.id).catch(() => {});
+        if (idSet.has(sh.id) && !sh.locked) {
+          deletedIds.add(sh.id);
+          if (sh.type === "image") {
+            void tauriApi.evictCachedImage(sh.id).catch(() => {});
+          }
         }
       }
+      const remaining = s.shapes
+        .filter((sh) => !deletedIds.has(sh.id))
+        .map((sh) => {
+          if (
+            sh.type === "vector" &&
+            sh.textMeta?.attachedPathShapeId &&
+            deletedIds.has(sh.textMeta.attachedPathShapeId)
+          ) {
+            return {
+              ...sh,
+              textMeta: { ...sh.textMeta, attachedPathShapeId: null },
+            } as VectorShape;
+          }
+          return sh;
+        });
       return {
         ...pushHistory(s),
-        shapes: s.shapes.filter((sh) => !(idSet.has(sh.id) && !sh.locked)),
+        shapes: remaining,
         selectedShapeId: null,
         selectedShapeIds: [],
         jobSummary: null,
@@ -2314,12 +2413,13 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   selectShape: (id, additive = false) =>
     set((s) => {
-      if (!id) return { selectedShapeId: null, selectedShapeIds: [] };
+      if (!id) return { selectedShapeId: null, selectedShapeIds: [], patternPanMode: false };
       const expanded = expandWithGroups(s.shapes, [id]);
       if (!additive) {
         return {
           selectedShapeIds: expanded,
           selectedShapeId: expanded[expanded.length - 1] ?? id,
+          patternPanMode: false,
         };
       }
       const cur = new Set(s.selectedShapeIds);
@@ -2333,6 +2433,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       return {
         selectedShapeIds: next,
         selectedShapeId: next.length > 0 ? next[next.length - 1] : null,
+        patternPanMode: false,
       };
     }),
 
@@ -2342,6 +2443,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       return {
         selectedShapeIds: expanded,
         selectedShapeId: expanded.length > 0 ? expanded[expanded.length - 1] : null,
+        patternPanMode: false,
       };
     }),
 
@@ -2495,6 +2597,41 @@ export const useAppStore = create<AppState>((set, get) => ({
       };
     }),
 
+  cutSelected: () => {
+    const s = get();
+    if (s.selectedShapeIds.length === 0) return;
+    const idSet = new Set(s.selectedShapeIds);
+    const unlocked = s.shapes.filter((sh) => idSet.has(sh.id) && !sh.locked);
+    if (unlocked.length === 0) {
+      s.pushToast("info", "Kesilecek kilitsiz nesne seçili değil.");
+      return;
+    }
+    set((state) => ({
+      ...pushHistory(state),
+      clipboardShapes: unlocked,
+      shapes: state.shapes
+        .filter((sh) => !unlocked.some((u) => u.id === sh.id))
+        .map((sh) => {
+          if (
+            sh.type === "vector" &&
+            sh.textMeta?.attachedPathShapeId &&
+            unlocked.some((u) => u.id === sh.textMeta!.attachedPathShapeId)
+          ) {
+            return {
+              ...sh,
+              textMeta: { ...sh.textMeta, attachedPathShapeId: null },
+            } as VectorShape;
+          }
+          return sh;
+        }),
+      selectedShapeId: null,
+      selectedShapeIds: [],
+      jobSummary: null,
+      jobPreview: null,
+    }));
+    get().pushToast("info", `${unlocked.length} nesne kesildi.`);
+  },
+
   copySelected: () =>
     set((s) => {
       if (s.selectedShapeIds.length === 0) return s;
@@ -2531,6 +2668,81 @@ export const useAppStore = create<AppState>((set, get) => ({
         shapes: [...s.shapes, ...pasted],
         selectedShapeIds: ids,
         selectedShapeId: ids[ids.length - 1] ?? null,
+        jobSummary: null,
+        jobPreview: null,
+      };
+    }),
+
+  pasteClipboardInPlace: () =>
+    set((s) => {
+      if (s.clipboardShapes.length === 0) return s;
+      const groupRemap = new Map<string, string>();
+      const pasted: CanvasShape[] = s.clipboardShapes.map((sh) => {
+        const newId = createShapeId(sh.type);
+        const nextGroupId = sh.groupId
+          ? (groupRemap.get(sh.groupId) ??
+            (() => {
+              const g = `grp-${nextGroupNum++}`;
+              groupRemap.set(sh.groupId!, g);
+              return g;
+            })())
+          : undefined;
+        return {
+          ...translateShape(sh, 0, 0),
+          id: newId,
+          groupId: nextGroupId,
+          locked: false,
+        };
+      });
+      const ids = pasted.map((p) => p.id);
+      s.pushToast("info", "Yerine yapıştırıldı.");
+      return {
+        ...pushHistory(s),
+        shapes: [...s.shapes, ...pasted],
+        selectedShapeIds: ids,
+        selectedShapeId: ids[ids.length - 1] ?? null,
+        jobSummary: null,
+        jobPreview: null,
+      };
+    }),
+
+  reorderSelectedShapes: (dir) =>
+    set((s) => {
+      if (s.selectedShapeIds.length === 0 || s.shapes.length < 2) return s;
+      const selSet = new Set(s.selectedShapeIds);
+      let next = [...s.shapes];
+      let changed = false;
+
+      if (dir === "front") {
+        const unselected = s.shapes.filter((sh) => !selSet.has(sh.id));
+        const selected = s.shapes.filter((sh) => selSet.has(sh.id));
+        next = [...unselected, ...selected];
+        changed = next.some((sh, i) => sh.id !== s.shapes[i].id);
+      } else if (dir === "back") {
+        const selected = s.shapes.filter((sh) => selSet.has(sh.id));
+        const unselected = s.shapes.filter((sh) => !selSet.has(sh.id));
+        next = [...selected, ...unselected];
+        changed = next.some((sh, i) => sh.id !== s.shapes[i].id);
+      } else if (dir === "forward") {
+        for (let i = next.length - 2; i >= 0; i--) {
+          if (selSet.has(next[i].id) && !selSet.has(next[i + 1].id)) {
+            [next[i], next[i + 1]] = [next[i + 1], next[i]];
+            changed = true;
+          }
+        }
+      } else if (dir === "backward") {
+        for (let i = 1; i < next.length; i++) {
+          if (selSet.has(next[i].id) && !selSet.has(next[i - 1].id)) {
+            [next[i], next[i - 1]] = [next[i - 1], next[i]];
+            changed = true;
+          }
+        }
+      }
+
+      if (!changed) return s;
+      return {
+        ...pushHistory(s),
+        shapes: next,
         jobSummary: null,
         jobPreview: null,
       };
@@ -2716,11 +2928,17 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (!b) return s;
       const cx = (b.minX + b.maxX) / 2;
       const cy = (b.minY + b.maxY) / 2;
+      const changed = new Set<string>();
+      const mapped = s.shapes.map((sh) => {
+        if (idSet.has(sh.id) && !sh.locked) {
+          changed.add(sh.id);
+          return rotateShapeAround(sh, degCCW, cx, cy);
+        }
+        return sh;
+      });
       return {
         ...pushHistory(s),
-        shapes: s.shapes.map((sh) =>
-          idSet.has(sh.id) && !sh.locked ? rotateShapeAround(sh, degCCW, cx, cy) : sh,
-        ),
+        shapes: resyncTextsAttachedTo(mapped, changed),
         jobSummary: null,
         jobPreview: null,
       };
@@ -2787,6 +3005,46 @@ export const useAppStore = create<AppState>((set, get) => ({
       return {
         ...pushHistory(s),
         shapes: [...s.shapes.filter((sh) => !removeIds.has(sh.id)), ...created],
+        selectedShapeIds: newIds,
+        selectedShapeId: newIds[newIds.length - 1] ?? null,
+        jobSummary: null,
+        jobPreview: null,
+      };
+    }),
+
+  ungroupTextIntoLetters: (shapeId) =>
+    set((s) => {
+      const targetId = shapeId ?? s.selectedShapeId;
+      if (!targetId) return s;
+      const targetIdx = s.shapes.findIndex((sh) => sh.id === targetId);
+      if (targetIdx < 0) return s;
+      const target = s.shapes[targetIdx];
+      if (target.locked || target.type !== "vector" || target.paths.length <= 1) {
+        s.pushToast("info", "Ayrılacak birden fazla harf/parça bulunamadı.");
+        return s;
+      }
+      const worldPolys = shapeToWorldPolylines(target);
+      const components = groupPolylinesIntoGlyphComponents(worldPolys);
+      if (components.length <= 1) {
+        s.pushToast("info", "Ayrılacak birden fazla harf/parça bulunamadı.");
+        return s;
+      }
+      const created: VectorShape[] = [];
+      for (const comp of components) {
+        const v = buildVectorShapeFromPolylines(createShapeId("vec"), target.layerId, comp);
+        if (v) created.push(v);
+      }
+      if (created.length <= 1) {
+        s.pushToast("info", "Ayrılacak birden fazla harf/parça bulunamadı.");
+        return s;
+      }
+      const nextShapes = [...s.shapes];
+      nextShapes.splice(targetIdx, 1, ...created);
+      const newIds = created.map((c) => c.id);
+      s.pushToast("success", `${created.length} harfe ayrıldı.`);
+      return {
+        ...pushHistory(s),
+        shapes: nextShapes,
         selectedShapeIds: newIds,
         selectedShapeId: newIds[newIds.length - 1] ?? null,
         jobSummary: null,
@@ -2891,9 +3149,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       });
       if (!rebuilt) return s;
       const nextShape = target.manualTabs ? { ...rebuilt, manualTabs: target.manualTabs } : rebuilt;
+      const mapped = s.shapes.map((sh) => (sh.id === shapeId ? nextShape : sh));
       return {
         ...pushHistory(s),
-        shapes: s.shapes.map((sh) => (sh.id === shapeId ? nextShape : sh)),
+        shapes: resyncTextsAttachedTo(mapped, new Set([shapeId])),
         jobSummary: null,
         jobPreview: null,
       };
@@ -2905,10 +3164,58 @@ export const useAppStore = create<AppState>((set, get) => ({
       saveWorkspaceMaterial(next);
       return { workspaceMaterial: next };
     }),
+  setCuttingMatId: (id) =>
+    set((s) => {
+      const preset = findCuttingMatPreset(id);
+      saveCuttingMatPrefs({ cuttingMatId: id, showCuttingMat: s.showCuttingMat });
+      if (preset) {
+        const nextMs: MachineSettings = {
+          ...s.machineSettings,
+          workWidthMm: preset.w,
+          workHeightMm: preset.h,
+        };
+        saveMachineSettings(nextMs);
+        return {
+          cuttingMatId: id,
+          workWidthMm: preset.w,
+          workHeightMm: preset.h,
+          machineSettings: nextMs,
+        };
+      }
+      return { cuttingMatId: id };
+    }),
+  setShowCuttingMat: (showCuttingMat) =>
+    set((s) => {
+      saveCuttingMatPrefs({ cuttingMatId: s.cuttingMatId, showCuttingMat });
+      return { showCuttingMat };
+    }),
+  setRegistrationMarks: (patch) =>
+    set((s) => {
+      const next = sanitizeRegistrationMarkSettings({ ...s.registrationMarks, ...patch });
+      saveRegistrationMarkSettings(next);
+      return { registrationMarks: next };
+    }),
+  resetRegistrationMarks: () =>
+    set((s) => {
+      const next = {
+        ...DEFAULT_REGISTRATION_MARK_SETTINGS,
+        enabled: s.registrationMarks.enabled,
+      };
+      saveRegistrationMarkSettings(next);
+      return { registrationMarks: next };
+    }),
   setMaterialPreviewMode: (materialPreviewMode) => set({ materialPreviewMode }),
   setMaterialPreviewFlipH: (materialPreviewFlipH) => set({ materialPreviewFlipH }),
 
-  loadProjectState: (shapes, layers, workWidthMm, workHeightMm, workspaceMaterial) =>
+  loadProjectState: (
+    shapes,
+    layers,
+    workWidthMm,
+    workHeightMm,
+    workspaceMaterial,
+    cuttingMatId,
+    registrationMarks,
+  ) =>
     set((s) => {
       const nextMs: MachineSettings = {
         ...s.machineSettings,
@@ -2922,6 +3229,16 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (workspaceMaterial) {
         saveWorkspaceMaterial(nextMat);
       }
+      const nextMatId = cuttingMatId ?? s.cuttingMatId;
+      if (cuttingMatId) {
+        saveCuttingMatPrefs({ cuttingMatId: nextMatId, showCuttingMat: s.showCuttingMat });
+      }
+      const nextReg = registrationMarks
+        ? sanitizeRegistrationMarkSettings(registrationMarks)
+        : s.registrationMarks;
+      if (registrationMarks) {
+        saveRegistrationMarkSettings(nextReg);
+      }
       return {
         ...pushHistory(s),
         shapes,
@@ -2930,6 +3247,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         workHeightMm,
         machineSettings: nextMs,
         workspaceMaterial: nextMat,
+        cuttingMatId: nextMatId,
+        registrationMarks: nextReg,
         activeLayerId: layers[0]?.id ?? "layer-cut",
         selectedShapeId: null,
         selectedShapeIds: [],

@@ -60,6 +60,8 @@ import type {
   WcsCode,
 } from "../types";
 
+import { hydrateShapesWithFillPatternDataUrls } from "../utils/shapeFillPatterns";
+
 function stripLayerUiFields(layers: LayerConfig[]) {
   return layers.map(({ swatchColor: _swatch, ...rest }) => rest);
 }
@@ -71,6 +73,37 @@ function stripSubpaths(paths: VectorSubpath[]) {
 /** Dev Base64 previewDataUrl ve UI-only alanlarını Rust IPC'ye göndermeden ayırır. */
 function stripShapeUiFields(shapes: CanvasShape[]) {
   return shapes.map((shape) => {
+    if (shape.type === "image") {
+      const {
+        previewDataUrl: _preview,
+        originalPreviewDataUrl: _origPreview,
+        showOriginalInLaser: _showOrigLaser,
+        sourceKind: _sourceKind,
+        naturalWidth: _nw,
+        naturalHeight: _nh,
+        locked: _l,
+        ...rest
+      } = shape;
+      return rest;
+    }
+    if (shape.type === "vector") {
+      const { locked: _l, textMeta: _tm, fillStyle: _fs, paths, ...rest } = shape;
+      return {
+        ...rest,
+        paths: paths.map(({ bezierNodes: _bn, ...p }) => p),
+      };
+    }
+    if (shape.type === "rect" || shape.type === "circle") {
+      const { locked: _l, fillStyle: _fs, ...rest } = shape;
+      return rest;
+    }
+    const { locked: _l, ...rest } = shape;
+    return rest;
+  });
+}
+
+function stripShapeUiFieldsForPrint(shapes: CanvasShape[]) {
+  return hydrateShapesWithFillPatternDataUrls(shapes).map((shape) => {
     if (shape.type === "image") {
       const {
         previewDataUrl: _preview,
@@ -775,7 +808,7 @@ export const tauriApi = {
     }>("generate_print_cut_sheet", {
       req: {
         ...req,
-        shapes: stripShapeUiFields(req.shapes),
+        shapes: stripShapeUiFieldsForPrint(req.shapes),
         layers: stripLayerUiFields(req.layers),
       },
     }),
@@ -812,7 +845,7 @@ export const tauriApi = {
       dpi,
       req: {
         ...req,
-        shapes: stripShapeUiFields(req.shapes),
+        shapes: stripShapeUiFieldsForPrint(req.shapes),
         layers: stripLayerUiFields(req.layers),
       },
     }),

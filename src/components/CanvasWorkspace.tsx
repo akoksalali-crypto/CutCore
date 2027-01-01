@@ -13,7 +13,7 @@ import {
 } from "react-konva";
 import type Konva from "konva";
 import { save } from "@tauri-apps/plugin-dialog";
-import { Crosshair, Download, Eye, FlipHorizontal2, Maximize2, Minus, OctagonX, Plus } from "lucide-react";
+import { ChevronDown, ChevronRight, Crosshair, Download, Eye, FlipHorizontal2, Maximize2, Minus, OctagonX, Plus } from "lucide-react";
 import {
   checkShapesOutsideMaterial,
   getMaterialTextureCanvas,
@@ -23,6 +23,18 @@ import {
   resolveProofCutPaths,
   type MaterialBoundsMm,
 } from "../utils/workspaceMaterial";
+import { findCuttingMatPreset } from "../utils/cuttingMatVisual";
+import { computeRegistrationMarksLayout } from "../utils/registrationMarks";
+import {
+  arcLenOnOrientedCurve,
+  attachTextShapeToTarget,
+  findNearestPathTarget,
+  mapFlatTextToCurve,
+  prepareOrientedCurve,
+  resolveAttachedCurveSubpath,
+  resolveTextFlatPaths,
+} from "../utils/textOnPath";
+import { resolveVariableText } from "../utils/variableText";
 import {
   MACHINE_ORIGIN_LABELS,
   START_FROM_LABELS,
@@ -64,10 +76,12 @@ import {
   type LayerVisualStyle,
 } from "../theme/themes";
 import {
+  appendRoundedRectPath,
   buildLayerCompositeFillPath,
   buildShapeLocalFillPath,
   getHatchTileCanvas,
 } from "../utils/fillRender";
+import { drawShapeVisualFill, hasActiveVisualFill } from "../utils/shapeFillPatterns";
 import { computeCroppedWorldTransform, computeKonvaCropPixels } from "../utils/imageCrop";
 import {
   DEFAULT_STICKER_CONTOUR_OPTIONS,
@@ -93,6 +107,7 @@ import {
   resolveRectRadii,
   rotatePointCCW,
   shapeToWorldPolylines,
+  splitSelectedForBoolean,
   type Pt,
   type SnapHit,
 } from "../utils/cadGeometry";
@@ -567,6 +582,37 @@ export function CanvasWorkspace() {
   const hudExtraRef = useRef<HTMLDivElement | null>(null);
   const hudInteractionActiveRef = useRef(false);
   const hoveredShapeIdRef = useRef<string | null>(null);
+  const [inlineTextId, setInlineTextId] = useState<string | null>(null);
+  const [inlineTextDraft, setInlineTextDraft] = useState<string>("");
+  const inlineInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const inlineTextReqRef = useRef(0);
+  const [pathSnapHighlight, setPathSnapHighlight] = useState<VectorSubpath | null>(null);
+  const [textOffsetHud, setTextOffsetHud] = useState<{ x: number; y: number; text: string } | null>(null);
+  const textHandleDragRef = useRef<{
+    shapeId: string;
+    startPointerMm: Pt;
+    startShapeX: number;
+    startShapeY: number;
+    wasAttached: boolean;
+    preDragSnapshot: Partial<VectorShape>;
+    lastCommittedPatch: Partial<VectorShape> | null;
+  } | null>(null);
+  const textNormalDragRef = useRef<{
+    shapeId: string;
+    anchorMm: Pt;
+    railBaseMm: Pt;
+    normalVec: Pt;
+    curve: VectorSubpath;
+    flatPaths: VectorSubpath[];
+    flatWidthMm: number;
+    flatHeightMm: number;
+    startOff: number;
+    flipSide: boolean;
+    reverse: boolean;
+    preDragSnapshot: Partial<VectorShape>;
+    lastPatch: Partial<VectorShape> | null;
+  } | null>(null);
+  const flatPathsHydratedRef = useRef<Set<string>>(new Set());
   const [draggingNewGuide, setDraggingNewGuide] = useState<
     | { axis: "x" | "y"; worldMm: number; viewportPx: number; overRuler: boolean }
     | { axis: "xy"; worldMmX: number; worldMmY: number; viewportPxX: number; viewportPxY: number; overRuler: boolean }
@@ -690,6 +736,7 @@ export function CanvasWorkspace() {
     y: number;
     shapeId: string;
   } | null>(null);
+  const [openCtxGroup, setOpenCtxGroup] = useState<string | null>(null);
 
   const {
     workWidthMm,
@@ -752,13 +799,23 @@ export function CanvasWorkspace() {
     setActiveTool,
     undo,
     redo,
+    historyPast,
+    historyFuture,
+    clipboardShapes,
+    cutSelected,
     copySelected,
     pasteClipboard,
+    pasteClipboardInPlace,
     duplicateSelected,
     groupSelected,
     ungroupSelected,
     toggleLockSelected,
+    reorderSelectedShapes,
     convertSelectedToVector,
+    breakApartSelectedVector,
+    ungroupTextIntoLetters,
+    combineSelectedVectors,
+    replaceSelectedWithVector,
     updateVectorPaths,
     setVectorStartNode,
     filletCornerOnShape,
@@ -766,6 +823,7 @@ export function CanvasWorkspace() {
     reverseShapePathDirection,
     mergeVectorWithOtherOpenShape,
     setTextModalOpen,
+    setOffsetModalOpen,
     setTraceModalOpen,
     setAdjustImageModalOpen,
     setCropImageShapeId,
@@ -774,12 +832,17 @@ export function CanvasWorkspace() {
     openCutSettings,
     previewOverlayPaths,
     workspaceMaterial,
+    cuttingMatId,
+    showCuttingMat,
+    registrationMarks,
     labelGrid,
     setLabelGrid,
     materialPreviewMode,
     setMaterialPreviewMode,
     materialPreviewFlipH,
     setMaterialPreviewFlipH,
+    patternPanMode,
+    setPatternPanMode,
     pushToast,
   } = useAppStore();
 
@@ -1016,6 +1079,259 @@ export function CanvasWorkspace() {
     workspaceMaterial.enabled &&
     workspaceMaterial.finish !== "transparent" &&
     isDarkHexColor(workspaceMaterial.colorHex);
+  const activeCuttingMat = useMemo(
+    () => findCuttingMatPreset(cuttingMatId, workWidthMm, workHeightMm),
+    [cuttingMatId, workWidthMm, workHeightMm],
+  );
+  const useCuttingMatBackdrop = Boolean(
+    !materialPreviewMode &&
+      showCuttingMat &&
+      activeCuttingMat &&
+      activeCuttingMat.kind !== "page_only",
+  );
+  const regMarksLayout = useMemo(() => {
+    if (!registrationMarks.enabled || materialPreviewMode) return null;
+    const sheetBounds = workspaceMaterial.enabled
+      ? {
+          minX: matBounds.minX,
+          minY: matBounds.minY,
+          maxX: matBounds.maxX,
+          maxY: matBounds.maxY,
+        }
+      : { minX: 0, minY: 0, maxX: workWidthMm, maxY: workHeightMm };
+    return computeRegistrationMarksLayout(sheetBounds, registrationMarks);
+  }, [registrationMarks, materialPreviewMode, workspaceMaterial.enabled, matBounds, workWidthMm, workHeightMm]);
+  const regMarkHatchTile = useMemo(() => {
+    if (!regMarksLayout || typeof document === "undefined") return null;
+    const c = document.createElement("canvas");
+    c.width = 10;
+    c.height = 10;
+    const hCtx = c.getContext("2d");
+    if (hCtx) {
+      hCtx.strokeStyle = "rgba(100, 116, 139, 0.32)";
+      hCtx.lineWidth = 1;
+      hCtx.beginPath();
+      hCtx.moveTo(0, 10);
+      hCtx.lineTo(10, 0);
+      hCtx.moveTo(0, 0);
+      hCtx.lineTo(10, 10);
+      hCtx.stroke();
+    }
+    return c;
+  }, [Boolean(regMarksLayout)]);
+  const activeLiveTextShape = useMemo(() => {
+    if (selectedShapeIds.length !== 1 || !selectedShapeId) return null;
+    const sh = shapes.find((s) => s.id === selectedShapeId);
+    return sh && sh.type === "vector" && sh.textMeta && !sh.locked ? sh : null;
+  }, [shapes, selectedShapeId, selectedShapeIds.length]);
+
+  useEffect(() => {
+    if (!activeLiveTextShape || !activeLiveTextShape.textMeta) return;
+    const m = activeLiveTextShape.textMeta;
+    if (m.flatPaths && m.flatPaths.length > 0) return;
+    if (flatPathsHydratedRef.current.has(activeLiveTextShape.id)) return;
+    const resolved = resolveVariableText(m.text, m.serialStart ?? 1, m.serialPad ?? 3);
+    if (!resolved.trim()) return;
+    flatPathsHydratedRef.current.add(activeLiveTextShape.id);
+    const id = activeLiveTextShape.id;
+    void tauriApi
+      .textToVectorPaths({
+        text: resolved,
+        fontFamily: m.fontFamily,
+        heightMm: Math.max(1, m.heightMm),
+        bold: m.bold,
+        italic: m.italic,
+        letterSpacingMm: m.letterSpacingMm,
+        lineSpacing: m.lineSpacing,
+        align: m.align,
+        weld: m.weld,
+        curvePath: null,
+      })
+      .then((res) => {
+        const latest = useAppStore.getState().shapes.find((s) => s.id === id);
+        if (!latest || latest.type !== "vector" || !latest.textMeta) return;
+        updateShapeSilent(id, {
+          textMeta: {
+            ...latest.textMeta,
+            flatPaths: res.paths,
+            flatWidthMm: res.widthMm,
+            flatHeightMm: res.heightMm,
+          },
+        });
+      })
+      .catch(() => {
+        flatPathsHydratedRef.current.delete(id);
+      });
+  }, [activeLiveTextShape, updateShapeSilent]);
+
+  const inlineTextShape = useMemo(
+    () =>
+      inlineTextId
+        ? shapes.find(
+            (sh): sh is VectorShape =>
+              sh.id === inlineTextId && sh.type === "vector" && Boolean(sh.textMeta),
+          ) ?? null
+        : null,
+    [inlineTextId, shapes],
+  );
+
+  useEffect(() => {
+    if (!inlineTextId) return;
+    const t = window.setTimeout(() => {
+      inlineInputRef.current?.focus();
+      inlineInputRef.current?.select();
+    }, 0);
+    return () => window.clearTimeout(t);
+  }, [inlineTextId]);
+
+  const openInlineTextEditor = useCallback((sh: VectorShape) => {
+    if (!sh.textMeta || sh.locked) return;
+    setInlineTextId(sh.id);
+    setInlineTextDraft(sh.textMeta.text);
+  }, []);
+
+  const applyInlineTextUpdate = useCallback(
+    (shape: VectorShape, nextRawText: string) => {
+      const m = shape.textMeta;
+      if (!m || shape.locked) return;
+      const nextMeta = { ...m, text: nextRawText };
+      const resolved = resolveVariableText(nextRawText, m.serialStart ?? 1, m.serialPad ?? 3);
+      if (!resolved.trim()) {
+        updateShapeSilent(shape.id, { textMeta: nextMeta });
+        return;
+      }
+      const reqId = ++inlineTextReqRef.current;
+      window.setTimeout(() => {
+        if (reqId !== inlineTextReqRef.current) return;
+        tauriApi
+          .textToVectorPaths({
+            text: resolved,
+            fontFamily: nextMeta.fontFamily,
+            heightMm: Math.max(1, nextMeta.heightMm),
+            bold: nextMeta.bold,
+            italic: nextMeta.italic,
+            letterSpacingMm: nextMeta.letterSpacingMm,
+            lineSpacing: nextMeta.lineSpacing,
+            align: nextMeta.align,
+            weld: nextMeta.weld,
+            curvePath: null,
+          })
+          .then((res) => {
+            if (reqId !== inlineTextReqRef.current) return;
+            const enrichedMeta = {
+              ...nextMeta,
+              flatPaths: res.paths,
+              flatWidthMm: res.widthMm,
+              flatHeightMm: res.heightMm,
+            };
+            const curve = resolveAttachedCurveSubpath({ ...shape, textMeta: enrichedMeta }, useAppStore.getState().shapes);
+            if (curve) {
+              const mapped = mapFlatTextToCurve(res.paths, curve, {
+                startOffsetMm: enrichedMeta.pathStartOffsetMm ?? 0,
+                normalOffsetMm: enrichedMeta.pathNormalOffsetMm ?? 0,
+                flipSide: Boolean(enrichedMeta.pathFlipSide),
+                reverse: Boolean(enrichedMeta.pathReverse),
+              });
+              if (mapped) {
+                updateShapeSilent(shape.id, {
+                  x: roundMm(mapped.x),
+                  y: roundMm(mapped.y),
+                  width: roundMm(mapped.width),
+                  height: roundMm(mapped.height),
+                  origWidth: roundMm(mapped.width),
+                  origHeight: roundMm(mapped.height),
+                  rotation: 0,
+                  paths: mapped.paths,
+                  textMeta: { ...enrichedMeta, curvePath: curve },
+                });
+                return;
+              }
+            }
+            const nextW = Math.max(0.5, roundMm(res.widthMm));
+            const nextH = Math.max(0.5, roundMm(res.heightMm));
+            updateShapeSilent(shape.id, {
+              paths: res.paths,
+              width: nextW,
+              height: nextH,
+              origWidth: nextW,
+              origHeight: nextH,
+              textMeta: enrichedMeta,
+            });
+          })
+          .catch(() => {});
+      }, 45);
+    },
+    [updateShapeSilent],
+  );
+
+  const createLiveTextAt = useCallback(
+    async (mm: { x: number; y: number }) => {
+      const defaultFont = "Arial";
+      const defaultText = "Metin";
+      try {
+        const res = await tauriApi
+          .textToVectorPaths({
+            text: defaultText,
+            fontFamily: defaultFont,
+            heightMm: 14,
+            bold: false,
+            italic: false,
+            letterSpacingMm: 0,
+            lineSpacing: 1.25,
+            align: "left",
+            weld: false,
+            curvePath: null,
+          })
+          .catch(() =>
+            tauriApi.textToVectorPaths({
+              text: defaultText,
+              fontFamily: "Single-Line Laser (SHX)",
+              heightMm: 14,
+              bold: false,
+              italic: false,
+              letterSpacingMm: 0,
+              lineSpacing: 1.25,
+              align: "left",
+              weld: false,
+              curvePath: null,
+            }),
+          );
+        const w = Math.max(0.5, roundMm(res.widthMm));
+        const h = Math.max(0.5, roundMm(res.heightMm));
+        const shifted = res.paths.map((p) => ({
+          closed: p.closed,
+          points: p.points.map(([px, py]) => [px + mm.x, py + mm.y] as [number, number]),
+        }));
+        const v = buildVectorShapeFromPolylines(createShapeId("txt"), activeLayerId, shifted);
+        if (!v) return;
+        v.textMeta = {
+          text: defaultText,
+          fontFamily: defaultFont,
+          heightMm: 14,
+          bold: false,
+          italic: false,
+          letterSpacingMm: 0,
+          lineSpacing: 1.25,
+          align: "left",
+          weld: false,
+          flatPaths: res.paths,
+          flatWidthMm: w,
+          flatHeightMm: h,
+          attachedPathShapeId: null,
+          pathStartOffsetMm: 0,
+          pathNormalOffsetMm: 0,
+          pathFlipSide: false,
+          pathReverse: false,
+        };
+        addShape(v);
+        setActiveTool("select");
+        openInlineTextEditor(v);
+      } catch (err) {
+        pushToast("error", `Metin oluşturulamadı: ${errorToText(err)}`);
+      }
+    },
+    [activeLayerId, addShape, openInlineTextEditor, pushToast, setActiveTool],
+  );
   const matTextureCanvas = useMemo(
     () =>
       workspaceMaterial.enabled
@@ -1249,9 +1565,19 @@ export function CanvasWorkspace() {
           setLabelGrid({ enabled: !labelGrid.enabled });
           return;
         }
+        if (k === "x") {
+          e.preventDefault();
+          cutSelected();
+          return;
+        }
         if (k === "c") {
           e.preventDefault();
           copySelected();
+          return;
+        }
+        if (k === "v" && e.shiftKey) {
+          e.preventDefault();
+          pasteClipboardInPlace();
           return;
         }
         if (k === "v") {
@@ -1551,6 +1877,14 @@ export function CanvasWorkspace() {
         e.preventDefault();
         finishPenPath(false);
       } else if (e.key === "Escape") {
+        if (inlineTextId) {
+          setInlineTextId(null);
+          return;
+        }
+        if (patternPanMode) {
+          setPatternPanMode(false);
+          return;
+        }
         if (materialPreviewMode) {
           setMaterialPreviewMode(false);
           return;
@@ -1670,7 +2004,7 @@ export function CanvasWorkspace() {
             break;
           case "t":
             e.preventDefault();
-            setTextModalOpen(true);
+            setActiveTool("text");
             break;
         }
       }
@@ -1698,10 +2032,15 @@ export function CanvasWorkspace() {
     setActiveTool,
     materialPreviewMode,
     setMaterialPreviewMode,
+    patternPanMode,
+    setPatternPanMode,
+    inlineTextId,
     undo,
     redo,
+    cutSelected,
     copySelected,
     pasteClipboard,
+    pasteClipboardInPlace,
     duplicateSelected,
     groupSelected,
     ungroupSelected,
@@ -2410,6 +2749,22 @@ export function CanvasWorkspace() {
             pushToast("info", `Lazer taşınıyor → X${mx.toFixed(1)} Y${my.toFixed(1)}`),
           )
           .catch((err) => pushToast("error", errorToText(err)));
+      }
+      return;
+    }
+
+    if (activeTool === "text") {
+      const visibleLayers = new Set(layers.filter((l) => l.visible).map((l) => l.id));
+      const hits = findShapesAtPoint([mm.x, mm.y], shapes, visibleLayers, 4 / (PX_PER_MM * scale));
+      const existingTxt = hits.find(
+        (h): h is VectorShape => h.type === "vector" && Boolean(h.textMeta) && !h.locked,
+      );
+      if (existingTxt) {
+        selectShape(existingTxt.id, false);
+        setActiveTool("select");
+        openInlineTextEditor(existingTxt);
+      } else {
+        void createLiveTextAt(mm);
       }
       return;
     }
@@ -3489,6 +3844,7 @@ export function CanvasWorkspace() {
     if (!selectedSet.has(shapeId)) {
       selectShape(shapeId, false);
     }
+    setOpenCtxGroup(null);
     setContextMenu({ x: relX, y: relY, shapeId });
   };
 
@@ -3686,9 +4042,51 @@ export function CanvasWorkspace() {
     if (sh && sh.type === "vector" && sh.textMeta) {
       e.cancelBubble = true;
       selectShape(shapeId, false);
-      openTextEditorForShape(shapeId);
+      openInlineTextEditor(sh);
     }
   };
+
+  const startPatternPan = useCallback(
+    (shape: Exclude<CanvasShape, { type: "line" } | { type: "image" }>, e: Konva.KonvaEventObject<MouseEvent>) => {
+      if (!shape.fillStyle || shape.fillStyle.kind !== "pattern" || shape.locked) return;
+      e.cancelBubble = true;
+      e.evt.preventDefault();
+      const startClientX = e.evt.clientX;
+      const startClientY = e.evt.clientY;
+      const startOffX = shape.fillStyle.patternOffsetXMm ?? 0;
+      const startOffY = shape.fillStyle.patternOffsetYMm ?? 0;
+      const rotDeg = shape.rotation;
+      const preDragStyle = { ...shape.fillStyle };
+      let latestStyle = { ...shape.fillStyle };
+      const curScale = scale;
+
+      const onMove = (ev: MouseEvent) => {
+        const dxMm = (ev.clientX - startClientX) / (PX_PER_MM * curScale);
+        const dyMm = -(ev.clientY - startClientY) / (PX_PER_MM * curScale);
+        const [lx, ly] = rotatePointCCW(dxMm, dyMm, 0, 0, -rotDeg);
+        latestStyle = {
+          ...preDragStyle,
+          patternOffsetXMm: Math.round((startOffX + lx) * 100) / 100,
+          patternOffsetYMm: Math.round((startOffY + ly) * 100) / 100,
+        };
+        updateShapeSilent(shape.id, { fillStyle: latestStyle });
+      };
+      const onUp = () => {
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+        if (
+          latestStyle.patternOffsetXMm !== preDragStyle.patternOffsetXMm ||
+          latestStyle.patternOffsetYMm !== preDragStyle.patternOffsetYMm
+        ) {
+          updateShapeSilent(shape.id, { fillStyle: preDragStyle });
+          updateShape(shape.id, { fillStyle: latestStyle });
+        }
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    },
+    [scale, updateShape, updateShapeSilent],
+  );
 
   const renderVectorShape = (
     shape: VectorShape,
@@ -3712,6 +4110,12 @@ export function CanvasWorkspace() {
         : baseOpacity;
     const openDashedOnFill = style.isFillMode && style.showFill;
     const dimDashed = style.nonOutputDimmed && !isSelected;
+    const isPatternPanTarget =
+      patternPanMode &&
+      isSelected &&
+      activeTool === "select" &&
+      !shape.locked &&
+      shape.fillStyle?.kind === "pattern";
 
     return (
       <Shape
@@ -3730,7 +4134,10 @@ export function CanvasWorkspace() {
         opacity={effectiveOpacity}
         perfectDrawEnabled={false}
         shadowForStrokeEnabled={false}
-        draggable={activeTool === "select" && !spaceDown && !shape.locked}
+        draggable={activeTool === "select" && !spaceDown && !shape.locked && !isPatternPanTarget}
+        onMouseDown={(e) => {
+          if (isPatternPanTarget) startPatternPan(shape, e);
+        }}
         onClick={(e) => handleShapeClick(shape.id, e)}
         onDblClick={(e) => handleShapeDblClick(shape.id, e)}
         onContextMenu={(e) => handleShapeContextMenu(shape.id, e)}
@@ -3869,6 +4276,26 @@ export function CanvasWorkspace() {
           const hasOpen = shape.paths.some((sub) => !sub.closed && sub.points.length >= 2);
 
           if (hasClosed) {
+            if (effectiveRenderMode !== "wireframe" && hasActiveVisualFill(shape) && shape.fillStyle) {
+              const fillPath = new Path2D();
+              for (const sub of shape.paths) {
+                if (!sub.closed || sub.points.length < 3) continue;
+                const pts = sub.points;
+                fillPath.moveTo(pts[0][0] * sx * PX_PER_MM, hPx - pts[0][1] * sy * PX_PER_MM);
+                for (let i = 1; i < pts.length; i++) {
+                  fillPath.lineTo(pts[i][0] * sx * PX_PER_MM, hPx - pts[i][1] * sy * PX_PER_MM);
+                }
+                fillPath.closePath();
+              }
+              drawShapeVisualFill(
+                ctx._context as CanvasRenderingContext2D,
+                fillPath,
+                { x: 0, y: 0, width: wPx, height: hPx },
+                shape.fillStyle,
+                PX_PER_MM,
+                () => stageRef.current?.batchDraw(),
+              );
+            }
             ctx.save();
             ctx.beginPath();
             for (const sub of shape.paths) {
@@ -3913,7 +4340,7 @@ export function CanvasWorkspace() {
             ctx.fillStrokeShape(konvaShape);
             return;
           }
-          if (style.showFill) {
+          if (style.showFill || hasActiveVisualFill(shape)) {
             const hasClosed = shape.paths.some((sub) => sub.closed && sub.points.length >= 2);
             const hasOpen = shape.paths.some((sub) => !sub.closed && sub.points.length >= 2);
             if (hasClosed) {
@@ -4229,6 +4656,13 @@ export function CanvasWorkspace() {
     const shapeStroke = isSelected && shape.locked ? "#F59E0B" : stroke;
     const shapeFill = style.showFill ? "rgba(0,0,0,0.001)" : undefined;
     const shapeDash = style.nonOutputDimmed && !isSelected ? [5 / scale, 4 / scale] : undefined;
+    const useVisualFill = effectiveRenderMode !== "wireframe" && hasActiveVisualFill(shape) && Boolean(shape.fillStyle);
+    const isPatternPanTarget =
+      patternPanMode &&
+      isSelected &&
+      activeTool === "select" &&
+      !shape.locked &&
+      shape.fillStyle?.kind === "pattern";
 
     if (shape.type === "rect") {
       const [rTl, rTr, rBr, rBl] = resolveRectRadii(
@@ -4237,12 +4671,81 @@ export function CanvasWorkspace() {
         shape.cornerRadius,
         shape.cornerRadii,
       );
-      const cornerPx: number[] = [
+      const cornerPx: [number, number, number, number] = [
         rTl * PX_PER_MM,
         rTr * PX_PER_MM,
         rBr * PX_PER_MM,
         rBl * PX_PER_MM,
       ];
+      if (useVisualFill && shape.fillStyle) {
+        return (
+          <Shape
+            key={shape.id}
+            ref={(n) => registerRef(shape.id, n)}
+            x={cxPx}
+            y={cyPx}
+            width={wPx}
+            height={hPx}
+            offsetX={wPx / 2}
+            offsetY={hPx / 2}
+            rotation={konvaRot}
+            stroke={shapeStroke}
+            strokeWidth={strokeWidth}
+            hitStrokeWidth={12 / scale}
+            opacity={effectiveOpacity}
+            dash={shapeDash}
+            perfectDrawEnabled={false}
+            shadowForStrokeEnabled={false}
+            draggable={canDrag && !isPatternPanTarget}
+            onMouseDown={(e) => {
+              if (isPatternPanTarget) startPatternPan(shape, e);
+            }}
+            onClick={(e) => handleShapeClick(shape.id, e)}
+            onContextMenu={(e) => handleShapeContextMenu(shape.id, e)}
+            onMouseEnter={() => {
+              if (activeTool === "select") hoveredShapeIdRef.current = shape.id;
+            }}
+            onMouseLeave={() => {
+              if (hoveredShapeIdRef.current === shape.id) {
+                hoveredShapeIdRef.current = null;
+                if (!hudInteractionActiveRef.current) hideCursorHud();
+              }
+            }}
+            onDragStart={handleDragStart}
+            onDragMove={handleDragMove}
+            onDragEnd={handleDragEnd}
+            onTransformStart={handleTransformStart}
+            onTransform={handleTransform}
+            onTransformEnd={handleTransformEnd}
+            sceneFunc={(ctx, konvaShape) => {
+              const p = new Path2D();
+              appendRoundedRectPath(p, 0, 0, wPx, hPx, cornerPx);
+              drawShapeVisualFill(
+                ctx._context as CanvasRenderingContext2D,
+                p,
+                { x: 0, y: 0, width: wPx, height: hPx },
+                shape.fillStyle!,
+                PX_PER_MM,
+                () => stageRef.current?.batchDraw(),
+              );
+              const rawCtx = ctx._context as CanvasRenderingContext2D;
+              rawCtx.save();
+              rawCtx.strokeStyle = shapeStroke;
+              rawCtx.lineWidth = strokeWidth;
+              if (shapeDash) rawCtx.setLineDash(shapeDash);
+              rawCtx.stroke(p);
+              rawCtx.restore();
+              void konvaShape;
+            }}
+            hitFunc={(ctx, konvaShape) => {
+              ctx.beginPath();
+              ctx.rect(0, 0, wPx, hPx);
+              ctx.closePath();
+              ctx.fillStrokeShape(konvaShape);
+            }}
+          />
+        );
+      }
       return (
         <Rect
           key={shape.id}
@@ -4279,6 +4782,76 @@ export function CanvasWorkspace() {
           onTransformStart={handleTransformStart}
           onTransform={handleTransform}
           onTransformEnd={handleTransformEnd}
+        />
+      );
+    }
+
+    if (useVisualFill && shape.fillStyle) {
+      return (
+        <Shape
+          key={shape.id}
+          ref={(n) => registerRef(shape.id, n)}
+          x={cxPx}
+          y={cyPx}
+          width={wPx}
+          height={hPx}
+          offsetX={wPx / 2}
+          offsetY={hPx / 2}
+          rotation={konvaRot}
+          stroke={shapeStroke}
+          strokeWidth={strokeWidth}
+          hitStrokeWidth={12 / scale}
+          opacity={effectiveOpacity}
+          dash={shapeDash}
+          perfectDrawEnabled={false}
+          shadowForStrokeEnabled={false}
+          draggable={canDrag && !isPatternPanTarget}
+          onMouseDown={(e) => {
+            if (isPatternPanTarget) startPatternPan(shape, e);
+          }}
+          onClick={(e) => handleShapeClick(shape.id, e)}
+          onContextMenu={(e) => handleShapeContextMenu(shape.id, e)}
+          onMouseEnter={() => {
+            if (activeTool === "select") hoveredShapeIdRef.current = shape.id;
+          }}
+          onMouseLeave={() => {
+            if (hoveredShapeIdRef.current === shape.id) {
+              hoveredShapeIdRef.current = null;
+              if (!hudInteractionActiveRef.current) hideCursorHud();
+            }
+          }}
+          onDragStart={handleDragStart}
+          onDragMove={handleDragMove}
+          onDragEnd={handleDragEnd}
+          onTransformStart={handleTransformStart}
+          onTransform={handleTransform}
+          onTransformEnd={handleTransformEnd}
+          sceneFunc={(ctx, konvaShape) => {
+            const p = new Path2D();
+            p.ellipse(wPx / 2, hPx / 2, Math.max(0.1, wPx / 2), Math.max(0.1, hPx / 2), 0, 0, Math.PI * 2);
+            drawShapeVisualFill(
+              ctx._context as CanvasRenderingContext2D,
+              p,
+              { x: 0, y: 0, width: wPx, height: hPx },
+              shape.fillStyle!,
+              PX_PER_MM,
+              () => stageRef.current?.batchDraw(),
+            );
+            const rawCtx = ctx._context as CanvasRenderingContext2D;
+            rawCtx.save();
+            rawCtx.strokeStyle = shapeStroke;
+            rawCtx.lineWidth = strokeWidth;
+            if (shapeDash) rawCtx.setLineDash(shapeDash);
+            rawCtx.stroke(p);
+            rawCtx.restore();
+            void konvaShape;
+          }}
+          hitFunc={(ctx, konvaShape) => {
+            ctx.beginPath();
+            ctx.ellipse(wPx / 2, hPx / 2, Math.max(0.1, wPx / 2), Math.max(0.1, hPx / 2), 0, 0, Math.PI * 2);
+            ctx.closePath();
+            ctx.fillStrokeShape(konvaShape);
+          }}
         />
       );
     }
@@ -5193,9 +5766,11 @@ export function CanvasWorkspace() {
     ? "cursor-grabbing"
     : spaceDown
       ? "cursor-grab"
-      : activeTool !== "select"
-        ? "cursor-crosshair"
-        : "cursor-default";
+      : activeTool === "text"
+        ? "cursor-text"
+        : activeTool !== "select"
+          ? "cursor-crosshair"
+          : "cursor-default";
 
   return (
     <main className="flex-1 min-w-0 relative bg-bg overflow-hidden flex flex-col">
@@ -5337,13 +5912,177 @@ export function CanvasWorkspace() {
         >
           {/* Çalışma Alanı ve Izgara */}
           <Layer>
+            {useCuttingMatBackdrop && activeCuttingMat && (
+              <Shape
+                name="cutting-mat-visual"
+                listening={false}
+                perfectDrawEnabled={false}
+                sceneFunc={(ctx) => {
+                  const raw = ctx._context as CanvasRenderingContext2D;
+                  const lipTop = activeCuttingMat.lipTopMm * PX_PER_MM;
+                  const lipSide = activeCuttingMat.lipSideMm * PX_PER_MM;
+                  const lipBot = activeCuttingMat.lipBottomMm * PX_PER_MM;
+                  const ox = -lipSide;
+                  const oy = -lipTop;
+                  const ow = boardW + lipSide * 2;
+                  const oh = boardH + lipTop + lipBot;
+                  const isDarkTheme = !preset.isLight;
+
+                  raw.save();
+                  if (activeCuttingMat.kind === "matless_roll") {
+                    // Matsız rulo besleme: yan baskı tekerleği kılavuz şeritleri + üst yön oku
+                    raw.fillStyle = isDarkTheme ? "rgba(15,23,42,0.55)" : activeCuttingMat.bedTint;
+                    raw.fillRect(0, 0, boardW, boardH);
+                    const trackW = 8 * PX_PER_MM;
+                    raw.fillStyle = "rgba(20, 184, 166, 0.14)";
+                    raw.fillRect(-trackW, 0, trackW, boardH);
+                    raw.fillRect(boardW, 0, trackW, boardH);
+                    raw.strokeStyle = "rgba(20, 184, 166, 0.55)";
+                    raw.lineWidth = 1.2 / scale;
+                    raw.setLineDash([6 / scale, 5 / scale]);
+                    raw.beginPath();
+                    raw.moveTo(0, 0);
+                    raw.lineTo(0, boardH);
+                    raw.moveTo(boardW, 0);
+                    raw.lineTo(boardW, boardH);
+                    raw.stroke();
+                    raw.setLineDash([]);
+                    // Üst rulo besleme oku
+                    const ax = boardW / 2;
+                    const ay = -lipTop * 0.55;
+                    const ar = 7 * PX_PER_MM;
+                    raw.fillStyle = activeCuttingMat.accentColor;
+                    raw.beginPath();
+                    raw.moveTo(ax, ay - ar * 0.55);
+                    raw.lineTo(ax + ar * 0.7, ay + ar * 0.45);
+                    raw.lineTo(ax - ar * 0.7, ay + ar * 0.45);
+                    raw.closePath();
+                    raw.fill();
+                  } else {
+                    // Plastik kesim matı gövdesi + yumuşak gölge
+                    const rad = Math.min(ow, oh) * 0.025;
+                    raw.save();
+                    raw.shadowColor = isDarkTheme ? "rgba(0,0,0,0.45)" : "rgba(15,23,42,0.18)";
+                    raw.shadowBlur = 14 / scale;
+                    raw.shadowOffsetY = 4 / scale;
+                    raw.beginPath();
+                    raw.roundRect(ox, oy, ow, oh, rad);
+                    raw.fillStyle = isDarkTheme ? "rgba(30,41,59,0.78)" : activeCuttingMat.rimFill;
+                    raw.fill();
+                    raw.restore();
+
+                    raw.beginPath();
+                    raw.roundRect(ox, oy, ow, oh, rad);
+                    raw.strokeStyle = activeCuttingMat.rimBorder;
+                    raw.lineWidth = 1.5 / scale;
+                    raw.stroke();
+
+                    // Mat yapışkan kesim alanı
+                    raw.fillStyle = isDarkTheme ? "rgba(15,23,42,0.52)" : activeCuttingMat.bedTint;
+                    raw.fillRect(0, 0, boardW, boardH);
+
+                    // Mat baskılı ızgara çizgileri (inç veya mm)
+                    const majorMm = activeCuttingMat.gridUnit === "inch" ? 25.4 : 20;
+                    const minorMm = activeCuttingMat.gridUnit === "inch" ? 12.7 : 10;
+                    const minorStepPx = minorMm * PX_PER_MM;
+                    const majorStepPx = majorMm * PX_PER_MM;
+
+                    if (minorStepPx * scale >= 10) {
+                      raw.strokeStyle = isDarkTheme ? "rgba(255,255,255,0.08)" : activeCuttingMat.gridMinor;
+                      raw.lineWidth = 0.7 / scale;
+                      raw.beginPath();
+                      for (let x = 0; x <= boardW + 0.5; x += minorStepPx) {
+                        raw.moveTo(x, 0);
+                        raw.lineTo(x, boardH);
+                      }
+                      for (let y = 0; y <= boardH + 0.5; y += minorStepPx) {
+                        raw.moveTo(0, y);
+                        raw.lineTo(boardW, y);
+                      }
+                      raw.stroke();
+                    }
+
+                    raw.strokeStyle = isDarkTheme ? "rgba(255,255,255,0.18)" : activeCuttingMat.gridMajor;
+                    raw.lineWidth = 1.1 / scale;
+                    raw.beginPath();
+                    for (let x = 0; x <= boardW + 0.5; x += majorStepPx) {
+                      raw.moveTo(x, 0);
+                      raw.lineTo(x, boardH);
+                    }
+                    for (let y = 0; y <= boardH + 0.5; y += majorStepPx) {
+                      raw.moveTo(0, y);
+                      raw.lineTo(boardW, y);
+                    }
+                    raw.stroke();
+
+                    // Mat dış çerçeve çizgisi
+                    raw.strokeStyle = activeCuttingMat.accentColor;
+                    raw.globalAlpha = 0.55;
+                    raw.lineWidth = 1.25 / scale;
+                    raw.strokeRect(0, 0, boardW, boardH);
+                    raw.globalAlpha = 1;
+
+                    // Kenar cetvel sayıları (inç: 1..12, mm: 2..30 cm)
+                    if (majorStepPx * scale >= 24) {
+                      raw.fillStyle = isDarkTheme ? "rgba(226,232,240,0.58)" : "rgba(51,65,85,0.68)";
+                      raw.font = `600 ${Math.max(8, 10 / scale)}px ui-monospace, SFMono-Regular, monospace`;
+                      raw.textAlign = "center";
+                      raw.textBaseline = "middle";
+                      const xCount = Math.floor(boardW / majorStepPx + 1e-4);
+                      for (let i = 1; i <= xCount; i++) {
+                        const lbl = activeCuttingMat.gridUnit === "inch" ? String(i) : String(i * 2);
+                        raw.fillText(lbl, i * majorStepPx - majorStepPx * 0.5, -lipTop * 0.25);
+                      }
+                      const yCount = Math.floor(boardH / majorStepPx + 1e-4);
+                      for (let i = 1; i <= yCount; i++) {
+                        const lbl = activeCuttingMat.gridUnit === "inch" ? String(i) : String(i * 2);
+                        raw.fillText(lbl, -lipSide * 0.5, i * majorStepPx - majorStepPx * 0.5);
+                      }
+                    }
+
+                    // Üst yükleme yönü oku (▲)
+                    const ax = boardW / 2;
+                    const ay = -lipTop * 0.58;
+                    const ar = 6.5 * PX_PER_MM;
+                    raw.fillStyle = isDarkTheme ? "rgba(226,232,240,0.72)" : "rgba(71,85,105,0.78)";
+                    raw.beginPath();
+                    raw.moveTo(ax, ay - ar * 0.52);
+                    raw.lineTo(ax + ar * 0.72, ay + ar * 0.42);
+                    raw.lineTo(ax - ar * 0.72, ay + ar * 0.42);
+                    raw.closePath();
+                    raw.fill();
+
+                    if (scale >= 0.42) {
+                      raw.fillStyle = isDarkTheme ? "rgba(226,232,240,0.55)" : "rgba(71,85,105,0.65)";
+                      raw.font = `700 ${Math.max(8, 9.5 / scale)}px system-ui, sans-serif`;
+                      raw.textAlign = "right";
+                      raw.textBaseline = "middle";
+                      raw.fillText(
+                        `CutCore · ${activeCuttingMat.shortTitle}`,
+                        boardW - 2,
+                        boardH + lipBot * 0.52,
+                      );
+                    }
+                  }
+                  raw.restore();
+                }}
+              />
+            )}
             <Rect
               name="workbed-bg"
               x={0}
               y={0}
               width={boardW}
               height={boardH}
-              fill={materialPreviewMode ? (preset.isLight ? "#e2e8f0" : "#0b1120") : preset.colors.canvasBg}
+              fill={
+                materialPreviewMode
+                  ? preset.isLight
+                    ? "#e2e8f0"
+                    : "#0b1120"
+                  : useCuttingMatBackdrop
+                    ? "transparent"
+                    : preset.colors.canvasBg
+              }
               stroke={preset.colors.border}
               strokeWidth={1.5 / scale}
             />
@@ -5399,6 +6138,69 @@ export function CanvasWorkspace() {
                   listening={false}
                 />
               </Group>
+            )}
+            {regMarksLayout && (
+              <Shape
+                name="registration-marks-overlay"
+                listening={false}
+                perfectDrawEnabled={false}
+                shadowForStrokeEnabled={false}
+                sceneFunc={(ctx) => {
+                  const rawCtx = ctx._context as CanvasRenderingContext2D;
+                  rawCtx.save();
+
+                  // Önbellekli çapraz tarama deseni (sensör yasak bölgeleri ve üst/alt boşluk şeritleri)
+                  if (regMarkHatchTile) {
+                    const pat = rawCtx.createPattern(regMarkHatchTile, "repeat");
+                    if (pat) {
+                      pat.setTransform(new DOMMatrix().scaleSelf(1 / scale, 1 / scale));
+                      rawCtx.fillStyle = pat;
+                      for (const z of regMarksLayout.forbiddenZones) {
+                        rawCtx.fillRect(
+                          mmToCanvasX(z.x),
+                          mmToCanvasY(z.y + z.h, workHeightMm),
+                          z.w * PX_PER_MM,
+                          z.h * PX_PER_MM,
+                        );
+                      }
+                      rawCtx.globalAlpha = 0.45;
+                      for (const s of regMarksLayout.marginStrips) {
+                        rawCtx.fillRect(
+                          mmToCanvasX(s.x),
+                          mmToCanvasY(s.y + s.h, workHeightMm),
+                          s.w * PX_PER_MM,
+                          s.h * PX_PER_MM,
+                        );
+                      }
+                      rawCtx.globalAlpha = 1;
+                    }
+                  }
+
+                  // Kırmızı güvenli baskı / kesim çerçevesi
+                  const sr = regMarksLayout.safeCutRect;
+                  rawCtx.strokeStyle = "rgba(239, 68, 68, 0.72)";
+                  rawCtx.lineWidth = 1 / scale;
+                  rawCtx.strokeRect(
+                    mmToCanvasX(sr.x),
+                    mmToCanvasY(sr.y + sr.h, workHeightMm),
+                    sr.w * PX_PER_MM,
+                    sr.h * PX_PER_MM,
+                  );
+
+                  // Optik kayıt işaretleri (sol-üst kare + L köşe işaretleri)
+                  rawCtx.fillStyle = "#111827";
+                  for (const m of regMarksLayout.marks) {
+                    rawCtx.fillRect(
+                      mmToCanvasX(m.x),
+                      mmToCanvasY(m.y + m.h, workHeightMm),
+                      m.w * PX_PER_MM,
+                      m.h * PX_PER_MM,
+                    );
+                  }
+
+                  rawCtx.restore();
+                }}
+              />
             )}
             {materialPreviewMode && clampedMatBounds && useCutoutMask && (
               <Shape
@@ -6490,6 +7292,466 @@ export function CanvasWorkspace() {
                 }
               />
             )}
+
+            {/* Yola Metin Oturtma: Hedef yol vurgusu + ⊕ Tutamacı + Dik Mesafe Kaydırıcısı (Transformer üzerinde) */}
+            {!materialPreviewMode &&
+              activeTool === "select" &&
+              activeLiveTextShape &&
+              activeLiveTextShape.textMeta &&
+              (() => {
+                const tm = activeLiveTextShape.textMeta;
+                const flatResolved = resolveTextFlatPaths(activeLiveTextShape);
+                const flatPaths = flatResolved?.paths ?? null;
+                const flatWidthMm = flatResolved?.widthMm ?? activeLiveTextShape.width;
+                const flatHeightMm = flatResolved?.heightMm ?? activeLiveTextShape.height;
+                const curve = resolveAttachedCurveSubpath(activeLiveTextShape, shapes);
+                const isAttached = Boolean(curve);
+                const flipSide = Boolean(tm.pathFlipSide);
+                const reverse = Boolean(tm.pathReverse);
+                const startOff = tm.pathStartOffsetMm ?? 0;
+                const normOff = tm.pathNormalOffsetMm ?? 0;
+
+                let anchorMm: Pt = [activeLiveTextShape.x - 4 / scale, activeLiveTextShape.y - 4 / scale];
+                let normalVec: Pt = [0, 1];
+                let tangentVec: Pt = [1, 0];
+                if (isAttached && curve && flatPaths && flatPaths.length > 0) {
+                  const mapped = mapFlatTextToCurve(flatPaths, curve, {
+                    startOffsetMm: startOff,
+                    normalOffsetMm: normOff,
+                    flipSide,
+                    reverse,
+                  });
+                  if (mapped) {
+                    anchorMm = mapped.anchorWorldPt;
+                    normalVec = mapped.anchorNormal;
+                    tangentVec = mapped.anchorTangent;
+                  }
+                }
+                const axPx = mmToCanvasX(anchorMm[0]);
+                const ayPx = mmToCanvasY(anchorMm[1], workHeightMm);
+                const handleR = 8 / scale;
+
+                const railSideMm = 24 / (PX_PER_MM * scale);
+                const railBaseMm: Pt = [
+                  anchorMm[0] - tangentVec[0] * railSideMm,
+                  anchorMm[1] - tangentVec[1] * railSideMm,
+                ];
+                const railMinMm = Math.min(-18, normOff - 10);
+                const railMaxMm = Math.max(24, normOff + 12);
+                const r0x = mmToCanvasX(railBaseMm[0] + normalVec[0] * railMinMm);
+                const r0y = mmToCanvasY(railBaseMm[1] + normalVec[1] * railMinMm, workHeightMm);
+                const r1x = mmToCanvasX(railBaseMm[0] + normalVec[0] * railMaxMm);
+                const r1y = mmToCanvasY(railBaseMm[1] + normalVec[1] * railMaxMm, workHeightMm);
+                const baseTickX = mmToCanvasX(railBaseMm[0]);
+                const baseTickY = mmToCanvasY(railBaseMm[1], workHeightMm);
+                const knobMmX = railBaseMm[0] + normalVec[0] * normOff;
+                const knobMmY = railBaseMm[1] + normalVec[1] * normOff;
+                const knobX = mmToCanvasX(knobMmX);
+                const knobY = mmToCanvasY(knobMmY, workHeightMm);
+                const anchorOffsetX = mmToCanvasX(anchorMm[0] + normalVec[0] * normOff);
+                const anchorOffsetY = mmToCanvasY(anchorMm[1] + normalVec[1] * normOff, workHeightMm);
+                const knobAngleDeg = (Math.atan2(-normalVec[1], normalVec[0]) * 180) / Math.PI;
+
+                const capturePreDragSnapshot = (sh: VectorShape): Partial<VectorShape> => ({
+                  x: sh.x,
+                  y: sh.y,
+                  width: sh.width,
+                  height: sh.height,
+                  origWidth: sh.origWidth,
+                  origHeight: sh.origHeight,
+                  rotation: sh.rotation,
+                  paths: sh.paths,
+                  textMeta: sh.textMeta ? { ...sh.textMeta } : undefined,
+                });
+
+                return (
+                  <>
+                    {pathSnapHighlight && pathSnapHighlight.points.length >= 2 && (
+                      <Line
+                        points={pathSnapHighlight.points.flatMap(([px, py]) => [
+                          mmToCanvasX(px),
+                          mmToCanvasY(py, workHeightMm),
+                        ])}
+                        closed={pathSnapHighlight.closed}
+                        stroke="#10B981"
+                        strokeWidth={2.4 / scale}
+                        dash={[6 / scale, 4 / scale]}
+                        listening={false}
+                      />
+                    )}
+
+                    {/* Dik mesafe rayı ve kaydırıcı topuzu (⊕ ile çakışmaması için teğet yönünde yan ofsetli) */}
+                    {isAttached && curve && flatPaths && flatPaths.length > 0 && (
+                      <>
+                        {/* 0 mm taban bağlantı çizgisi (⊕ -> ray 0 noktası) */}
+                        <Line
+                          points={[axPx, ayPx, baseTickX, baseTickY]}
+                          stroke="#10B981"
+                          strokeOpacity={0.55}
+                          strokeWidth={1.1 / scale}
+                          dash={[2.5 / scale, 2.5 / scale]}
+                          listening={false}
+                        />
+                        {/* Ray çizgisi */}
+                        <Line
+                          points={[r0x, r0y, r1x, r1y]}
+                          stroke="#10B981"
+                          strokeWidth={1.4 / scale}
+                          dash={[3.5 / scale, 2.5 / scale]}
+                          listening={false}
+                        />
+                        {/* Topuzdan metin taban ofsetine kısa kılavuz */}
+                        <Line
+                          points={[knobX, knobY, anchorOffsetX, anchorOffsetY]}
+                          stroke="#10B981"
+                          strokeOpacity={0.7}
+                          strokeWidth={1.2 / scale}
+                          listening={false}
+                        />
+                        {/* 0 mm işaret noktası */}
+                        <Ellipse
+                          x={baseTickX}
+                          y={baseTickY}
+                          radiusX={2.6 / scale}
+                          radiusY={2.6 / scale}
+                          fill="#10B981"
+                          listening={false}
+                        />
+                        <Group
+                          x={knobX}
+                          y={knobY}
+                          rotation={knobAngleDeg}
+                          draggable
+                          onMouseDown={(ev) => {
+                            ev.cancelBubble = true;
+                          }}
+                          onMouseEnter={(ev) => {
+                            const st = ev.target.getStage();
+                            if (st) st.container().style.cursor = "ns-resize";
+                          }}
+                          onMouseLeave={(ev) => {
+                            const st = ev.target.getStage();
+                            if (st) st.container().style.cursor = "";
+                          }}
+                          onDragStart={(ev) => {
+                            ev.cancelBubble = true;
+                            hudInteractionActiveRef.current = true;
+                            setDimLinesVisible(false);
+                            const fresh = useAppStore
+                              .getState()
+                              .shapes.find((s) => s.id === activeLiveTextShape.id);
+                            if (!fresh || fresh.type !== "vector" || !fresh.textMeta) {
+                              textNormalDragRef.current = null;
+                              return;
+                            }
+                            const freshFlat = resolveTextFlatPaths(fresh);
+                            const freshCurve = resolveAttachedCurveSubpath(fresh, useAppStore.getState().shapes);
+                            if (!freshFlat || !freshCurve) {
+                              textNormalDragRef.current = null;
+                              return;
+                            }
+                            textNormalDragRef.current = {
+                              shapeId: fresh.id,
+                              anchorMm,
+                              railBaseMm,
+                              normalVec,
+                              curve: freshCurve,
+                              flatPaths: freshFlat.paths,
+                              flatWidthMm: freshFlat.widthMm,
+                              flatHeightMm: freshFlat.heightMm,
+                              startOff: fresh.textMeta.pathStartOffsetMm ?? 0,
+                              flipSide: Boolean(fresh.textMeta.pathFlipSide),
+                              reverse: Boolean(fresh.textMeta.pathReverse),
+                              preDragSnapshot: capturePreDragSnapshot(fresh),
+                              lastPatch: null,
+                            };
+                          }}
+                          onDragMove={(ev) => {
+                            ev.cancelBubble = true;
+                            const d = textNormalDragRef.current;
+                            const p = ev.target.getStage()?.getPointerPosition();
+                            if (!d || !p) return;
+                            const wx = canvasToMmX((p.x - stagePos.x) / scale);
+                            const wy = canvasToMmY((p.y - stagePos.y) / scale, workHeightMm);
+                            const rawOff =
+                              (wx - d.railBaseMm[0]) * d.normalVec[0] +
+                              (wy - d.railBaseMm[1]) * d.normalVec[1];
+                            const snapped = Math.abs(rawOff) < 0.7 ? 0 : rawOff;
+                            const nextOff = Math.round(Math.max(-80, Math.min(120, snapped)) * 10) / 10;
+                            ev.target.position({
+                              x: mmToCanvasX(d.railBaseMm[0] + d.normalVec[0] * nextOff),
+                              y: mmToCanvasY(d.railBaseMm[1] + d.normalVec[1] * nextOff, workHeightMm),
+                            });
+                            const latest = useAppStore
+                              .getState()
+                              .shapes.find((s) => s.id === d.shapeId);
+                            if (!latest || latest.type !== "vector" || !latest.textMeta) return;
+                            const mapped = mapFlatTextToCurve(d.flatPaths, d.curve, {
+                              startOffsetMm: d.startOff,
+                              normalOffsetMm: nextOff,
+                              flipSide: d.flipSide,
+                              reverse: d.reverse,
+                            });
+                            if (mapped) {
+                              const patch: Partial<VectorShape> = {
+                                x: roundMm(mapped.x),
+                                y: roundMm(mapped.y),
+                                width: roundMm(mapped.width),
+                                height: roundMm(mapped.height),
+                                origWidth: roundMm(mapped.width),
+                                origHeight: roundMm(mapped.height),
+                                rotation: 0,
+                                paths: mapped.paths,
+                                textMeta: {
+                                  ...latest.textMeta,
+                                  flatPaths: d.flatPaths,
+                                  flatWidthMm: d.flatWidthMm,
+                                  flatHeightMm: d.flatHeightMm,
+                                  pathNormalOffsetMm: nextOff,
+                                  curvePath: d.curve,
+                                },
+                              };
+                              d.lastPatch = patch;
+                              updateShapeSilent(d.shapeId, patch);
+                              setTextOffsetHud({
+                                x: p.x + 14,
+                                y: p.y - 10,
+                                text: `Mesafe: ${nextOff >= 0 ? "+" : ""}${nextOff.toFixed(1)} mm`,
+                              });
+                            }
+                          }}
+                          onDragEnd={(ev) => {
+                            ev.cancelBubble = true;
+                            hudInteractionActiveRef.current = false;
+                            setDimLinesVisible(true);
+                            setTextOffsetHud(null);
+                            const d = textNormalDragRef.current;
+                            textNormalDragRef.current = null;
+                            if (d?.lastPatch) {
+                              updateShapeSilent(d.shapeId, d.preDragSnapshot);
+                              updateShape(d.shapeId, d.lastPatch);
+                            }
+                          }}
+                        >
+                          <Rect
+                            x={-9 / scale}
+                            y={-6 / scale}
+                            width={18 / scale}
+                            height={12 / scale}
+                            cornerRadius={6 / scale}
+                            fill="#10B981"
+                            stroke="#FFFFFF"
+                            strokeWidth={1.5 / scale}
+                            shadowColor="rgba(0,0,0,0.25)"
+                            shadowBlur={4 / scale}
+                          />
+                          <Line
+                            points={[-5 / scale, 0, 5 / scale, 0]}
+                            stroke="#FFFFFF"
+                            strokeWidth={1.3 / scale}
+                            listening={false}
+                          />
+                          <Line
+                            points={[-2.6 / scale, -2.4 / scale, -5.2 / scale, 0, -2.6 / scale, 2.4 / scale]}
+                            stroke="#FFFFFF"
+                            strokeWidth={1.3 / scale}
+                            lineCap="round"
+                            lineJoin="round"
+                            listening={false}
+                          />
+                          <Line
+                            points={[2.6 / scale, -2.4 / scale, 5.2 / scale, 0, 2.6 / scale, 2.4 / scale]}
+                            stroke="#FFFFFF"
+                            strokeWidth={1.3 / scale}
+                            lineCap="round"
+                            lineJoin="round"
+                            listening={false}
+                          />
+                        </Group>
+                      </>
+                    )}
+
+                    {/* ⊕ 4 Yönlü Yola Bağlama / Konum Kaydırma Tutamacı */}
+                    <Group
+                      x={axPx}
+                      y={ayPx}
+                      draggable
+                      onMouseDown={(ev) => {
+                        ev.cancelBubble = true;
+                      }}
+                      onMouseEnter={(ev) => {
+                        const st = ev.target.getStage();
+                        if (st) st.container().style.cursor = "move";
+                      }}
+                      onMouseLeave={(ev) => {
+                        const st = ev.target.getStage();
+                        if (st) st.container().style.cursor = "";
+                      }}
+                      onDragStart={(ev) => {
+                        ev.cancelBubble = true;
+                        hudInteractionActiveRef.current = true;
+                        setDimLinesVisible(false);
+                        const p = ev.target.getStage()?.getPointerPosition();
+                        const wx = p ? canvasToMmX((p.x - stagePos.x) / scale) : anchorMm[0];
+                        const wy = p ? canvasToMmY((p.y - stagePos.y) / scale, workHeightMm) : anchorMm[1];
+                        textHandleDragRef.current = {
+                          shapeId: activeLiveTextShape.id,
+                          startPointerMm: [wx, wy],
+                          startShapeX: activeLiveTextShape.x,
+                          startShapeY: activeLiveTextShape.y,
+                          wasAttached: isAttached,
+                          preDragSnapshot: capturePreDragSnapshot(activeLiveTextShape),
+                          lastCommittedPatch: null,
+                        };
+                      }}
+                      onDragMove={(ev) => {
+                        ev.cancelBubble = true;
+                        const dState = textHandleDragRef.current;
+                        const p = ev.target.getStage()?.getPointerPosition();
+                        if (!dState || !p) return;
+                        const wx = canvasToMmX((p.x - stagePos.x) / scale);
+                        const wy = canvasToMmY((p.y - stagePos.y) / scale, workHeightMm);
+
+                        const snapRad = dState.wasAttached ? 18 : 12;
+                        const hit = findNearestPathTarget(
+                          [wx, wy],
+                          shapes,
+                          layers,
+                          activeLiveTextShape.id,
+                          snapRad,
+                        );
+
+                        if (hit && flatPaths && flatPaths.length > 0) {
+                          const nextFlip = hit.isInside;
+                          const nextRev = reverse;
+                          const oriented = prepareOrientedCurve(hit.subpath, nextFlip, nextRev);
+                          const nextStart = roundMm(arcLenOnOrientedCurve(hit.closestPt, oriented));
+                          const mapped = mapFlatTextToCurve(flatPaths, hit.subpath, {
+                            startOffsetMm: nextStart,
+                            normalOffsetMm: normOff,
+                            flipSide: nextFlip,
+                            reverse: nextRev,
+                          });
+                          if (mapped) {
+                            const patch: Partial<VectorShape> = {
+                              x: roundMm(mapped.x),
+                              y: roundMm(mapped.y),
+                              width: roundMm(mapped.width),
+                              height: roundMm(mapped.height),
+                              origWidth: roundMm(mapped.width),
+                              origHeight: roundMm(mapped.height),
+                              rotation: 0,
+                              paths: mapped.paths,
+                              textMeta: {
+                                ...tm,
+                                flatPaths,
+                                flatWidthMm,
+                                flatHeightMm,
+                                attachedPathShapeId: hit.shape.id,
+                                curvePath: hit.subpath,
+                                pathStartOffsetMm: nextStart,
+                                pathNormalOffsetMm: normOff,
+                                pathFlipSide: nextFlip,
+                                pathReverse: nextRev,
+                              },
+                            };
+                            dState.wasAttached = true;
+                            dState.lastCommittedPatch = patch;
+                            updateShapeSilent(activeLiveTextShape.id, patch);
+                            setPathSnapHighlight(hit.subpath);
+                            setTextOffsetHud({
+                              x: p.x + 14,
+                              y: p.y - 12,
+                              text: `${nextFlip ? "İç" : "Dış"} · Konum ${nextStart.toFixed(1)} mm`,
+                            });
+                            ev.target.position({
+                              x: mmToCanvasX(mapped.anchorWorldPt[0]),
+                              y: mmToCanvasY(mapped.anchorWorldPt[1], workHeightMm),
+                            });
+                            return;
+                          }
+                        }
+
+                        // Yoldan uzağa çekildi → ayır ve düz metin olarak taşı
+                        setPathSnapHighlight(null);
+                        setTextOffsetHud(null);
+                        if (dState.wasAttached && flatPaths && flatPaths.length > 0) {
+                          const nextW = Math.max(0.5, roundMm(flatWidthMm));
+                          const nextH = Math.max(0.5, roundMm(flatHeightMm));
+                          const patch: Partial<VectorShape> = {
+                            x: roundMm(wx),
+                            y: roundMm(wy),
+                            width: nextW,
+                            height: nextH,
+                            origWidth: nextW,
+                            origHeight: nextH,
+                            paths: flatPaths,
+                            textMeta: {
+                              ...tm,
+                              flatPaths,
+                              flatWidthMm,
+                              flatHeightMm,
+                              attachedPathShapeId: null,
+                              curvePath: null,
+                              pathStartOffsetMm: 0,
+                              pathNormalOffsetMm: 0,
+                              pathFlipSide: false,
+                              pathReverse: false,
+                            },
+                          };
+                          dState.wasAttached = false;
+                          dState.lastCommittedPatch = patch;
+                          updateShapeSilent(activeLiveTextShape.id, patch);
+                        } else {
+                          const dx = wx - dState.startPointerMm[0];
+                          const dy = wy - dState.startPointerMm[1];
+                          const patch: Partial<VectorShape> = {
+                            x: roundMm(dState.startShapeX + dx),
+                            y: roundMm(dState.startShapeY + dy),
+                          };
+                          dState.lastCommittedPatch = patch;
+                          updateShapeSilent(activeLiveTextShape.id, patch);
+                        }
+                      }}
+                      onDragEnd={(ev) => {
+                        ev.cancelBubble = true;
+                        hudInteractionActiveRef.current = false;
+                        setDimLinesVisible(true);
+                        setPathSnapHighlight(null);
+                        setTextOffsetHud(null);
+                        const dState = textHandleDragRef.current;
+                        textHandleDragRef.current = null;
+                        if (dState?.lastCommittedPatch) {
+                          updateShapeSilent(dState.shapeId, dState.preDragSnapshot);
+                          updateShape(dState.shapeId, dState.lastCommittedPatch);
+                        }
+                      }}
+                    >
+                      <Ellipse
+                        radiusX={handleR}
+                        radiusY={handleR}
+                        fill="#FFFFFF"
+                        stroke={isAttached ? "#10B981" : "#0F172A"}
+                        strokeWidth={1.6 / scale}
+                        shadowColor="rgba(0,0,0,0.22)"
+                        shadowBlur={4 / scale}
+                      />
+                      <Line
+                        points={[-handleR * 0.55, 0, handleR * 0.55, 0]}
+                        stroke={isAttached ? "#10B981" : "#0F172A"}
+                        strokeWidth={1.3 / scale}
+                        listening={false}
+                      />
+                      <Line
+                        points={[0, -handleR * 0.55, 0, handleR * 0.55]}
+                        stroke={isAttached ? "#10B981" : "#0F172A"}
+                        strokeWidth={1.3 / scale}
+                        listening={false}
+                      />
+                    </Group>
+                  </>
+                );
+              })()}
           </Layer>
 
           {/* LightBurn Seçim Konturu (Marching Ants: tekil '- - -', gruplu '— · — ·') */}
@@ -6732,6 +7994,91 @@ export function CanvasWorkspace() {
             </Layer>
           )}
         </Stage>
+
+        {/* Yola metin oturtma canlı mesafe / konum rozeti */}
+        {textOffsetHud && (
+          <div
+            className="pointer-events-none absolute top-0 left-0 z-40 px-2 py-0.5 rounded bg-panel/95 border border-emerald-500 text-[10px] font-mono text-text shadow-md whitespace-nowrap"
+            style={{
+              transform: `translate3d(${Math.round(Math.min(size.width - 140, Math.max(8, textOffsetHud.x)))}px, ${Math.round(Math.min(size.height - 28, Math.max(8, textOffsetHud.y)))}px, 0)`,
+            }}
+          >
+            {textOffsetHud.text}
+          </div>
+        )}
+
+        {/* Desen Gezdirme Modu Üst Bandı */}
+        {patternPanMode && (
+          <div className="absolute top-3 left-1/2 -translate-x-1/2 z-40 rounded-full border border-emerald-500 bg-panel/95 shadow-xl px-3.5 py-1.5 flex items-center gap-2.5 text-xs text-text">
+            <span className="font-semibold text-emerald-600">Desen Gezdirme</span>
+            <span className="text-muted">Şeklin içinde sürükleyerek deseni konumlandırın · Esc: Çık</span>
+            <button
+              type="button"
+              onClick={() => setPatternPanMode(false)}
+              className="h-6 px-2.5 rounded-full bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold"
+            >
+              Bitir
+            </button>
+          </div>
+        )}
+
+        {/* Tuval Üzerinde Doğrudan Canlı Metin Düzenleyici */}
+        {inlineTextShape && inlineTextShape.textMeta && (() => {
+          const left = worldMmToViewportX(inlineTextShape.x, stagePos.x, scale);
+          const top = worldMmToViewportY(inlineTextShape.y + inlineTextShape.height, stagePos.y, scale, workHeightMm);
+          const boxW = Math.max(120, inlineTextShape.width * PX_PER_MM * scale);
+          const clampedLeft = Math.min(Math.max(8, left), Math.max(8, size.width - Math.max(220, boxW)));
+          const clampedTop = Math.min(Math.max(8, top - 46), Math.max(8, size.height - 96));
+          return (
+            <div
+              className="absolute z-40 rounded-lg border-2 border-emerald-500 bg-panel/95 shadow-xl p-1.5 flex items-start gap-1.5"
+              style={{ left: clampedLeft, top: clampedTop, minWidth: 220 }}
+              onMouseDown={(ev) => ev.stopPropagation()}
+            >
+              <textarea
+                ref={inlineInputRef}
+                rows={Math.min(4, Math.max(1, inlineTextDraft.split("\n").length))}
+                value={inlineTextDraft}
+                onChange={(ev) => {
+                  const val = ev.target.value;
+                  setInlineTextDraft(val);
+                  applyInlineTextUpdate(inlineTextShape, val);
+                }}
+                onKeyDown={(ev) => {
+                  if (ev.key === "Escape") {
+                    ev.preventDefault();
+                    setInlineTextId(null);
+                  } else if (ev.key === "Enter" && !ev.shiftKey) {
+                    ev.preventDefault();
+                    setInlineTextId(null);
+                  }
+                }}
+                className="flex-1 min-w-[140px] bg-bg border border-border rounded px-2 py-1 text-xs text-text focus:outline-none focus:border-emerald-500 resize-none"
+                placeholder="Metin yazın..."
+              />
+              <div className="flex flex-col gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setInlineTextId(null)}
+                  className="h-6 px-2 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-semibold"
+                >
+                  Tamam
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const id = inlineTextShape.id;
+                    setInlineTextId(null);
+                    openTextEditorForShape(id);
+                  }}
+                  className="h-6 px-2 rounded border border-border bg-surface hover:border-accent text-[10px] text-text"
+                >
+                  Gelişmiş…
+                </button>
+              </div>
+            </div>
+          );
+        })()}
 
         {/* Seçili nesne ölçü çizgileri (W / H) */}
         {!materialPreviewMode &&
@@ -7775,9 +9122,89 @@ export function CanvasWorkspace() {
           const ctxShape = shapes.find((s) => s.id === contextMenu.shapeId) ?? null;
           if (!ctxShape) return null;
           const isLiveText = ctxShape.type === "vector" && Boolean(ctxShape.textMeta);
-          const closeMenu = () => setContextMenu(null);
+          const pairSelected =
+            selectedShapeIds.length === 2
+              ? selectedShapeIds
+                  .map((id) => shapes.find((sh) => sh.id === id))
+                  .filter((sh): sh is CanvasShape => Boolean(sh))
+              : [];
+          const pairText =
+            pairSelected.length === 2
+              ? pairSelected.find(
+                  (sh): sh is VectorShape => sh.type === "vector" && Boolean(sh.textMeta) && !sh.locked,
+                ) ?? null
+              : null;
+          const pairTarget =
+            pairText && pairSelected.length === 2
+              ? pairSelected.find(
+                  (sh) => sh.id !== pairText.id && sh.type !== "image" && !(sh.type === "vector" && sh.textMeta),
+                ) ?? null
+              : null;
+          const closeMenu = () => {
+            setContextMenu(null);
+            setOpenCtxGroup(null);
+          };
           const menuBtn =
-            "w-full px-3 py-1.5 text-left text-xs text-text hover:bg-accent/15 hover:text-accent flex items-center justify-between gap-4";
+            "w-full px-3 py-1.5 text-left text-xs text-text hover:bg-accent/15 hover:text-accent flex items-center justify-between gap-3 disabled:opacity-40 disabled:pointer-events-none";
+          const subBtn =
+            "w-full pl-6 pr-3 py-1.5 text-left text-[11px] text-text hover:bg-accent/15 hover:text-accent flex items-center justify-between gap-3 disabled:opacity-40 disabled:pointer-events-none";
+          const toggleGroup = (id: string) =>
+            setOpenCtxGroup((cur) => (cur === id ? null : id));
+          const renderGroupHeader = (id: string, label: string) => {
+            const expanded = openCtxGroup === id;
+            return (
+              <button
+                type="button"
+                className={`${menuBtn} font-medium ${expanded ? "bg-accent/10 text-accent" : ""}`}
+                onClick={() => toggleGroup(id)}
+              >
+                <span>{label}</span>
+                {expanded ? (
+                  <ChevronDown className="w-3.5 h-3.5 shrink-0 opacity-75" />
+                ) : (
+                  <ChevronRight className="w-3.5 h-3.5 shrink-0 opacity-75" />
+                )}
+              </button>
+            );
+          };
+          const handleWeldCtx = () => {
+            closeMenu();
+            if (isLiveText && selectedShapeIds.length <= 1) {
+              const polys = shapeToWorldPolylines(ctxShape);
+              void tauriApi
+                .booleanVectorOps(polys, [], "weld")
+                .then((res) => {
+                  if (res.length === 0) {
+                    pushToast("warning", "Kaynak sonucu boş alan döndürdü.");
+                    return;
+                  }
+                  replaceSelectedWithVector(res, false);
+                  pushToast("success", `Kaynaklandırıldı (${res.length} kontur).`);
+                })
+                .catch((err) => pushToast("error", `Kaynak hatası: ${errorToText(err)}`));
+              return;
+            }
+            const ops = splitSelectedForBoolean(shapes, selectedShapeIds);
+            if (ops.operandCount < 2 || ops.subject.length === 0 || ops.clip.length === 0) {
+              pushToast("info", "Kaynaklamak için en az 2 kapalı şekil seçin.");
+              return;
+            }
+            void tauriApi
+              .booleanVectorOps(ops.subject, ops.clip, "weld")
+              .then((res) => {
+                if (res.length === 0) {
+                  pushToast("warning", "Kaynak sonucu boş alan döndürdü.");
+                  return;
+                }
+                replaceSelectedWithVector(res, false);
+                pushToast("success", `Kaynaklandırıldı (${res.length} kontur).`);
+              })
+              .catch((err) => pushToast("error", `Kaynak hatası: ${errorToText(err)}`));
+          };
+
+          const hasStickerGroup = ctxShape.type === "image" && ctxShape.sourceKind !== "gerber_raster" && caps.stickerContours;
+          const showPathGroup = ctxShape.type !== "image";
+
           return (
             <>
               <div
@@ -7790,11 +9217,62 @@ export function CanvasWorkspace() {
               />
               <div
                 style={{
-                  left: Math.max(8, Math.min(size.width - 210, contextMenu.x)),
-                  top: Math.max(8, Math.min(size.height - 260, contextMenu.y)),
+                  left: Math.max(8, Math.min(size.width - 236, contextMenu.x)),
+                  top: Math.max(8, Math.min(size.height - 420, contextMenu.y)),
                 }}
-                className="absolute z-40 w-52 rounded-lg bg-panel border border-border shadow-2xl py-1 overflow-hidden"
+                className="absolute z-40 w-56 max-h-[85vh] overflow-y-auto rounded-lg bg-panel border border-border shadow-2xl py-1"
               >
+                {/* Üst Geri Al / Yinele Satırı */}
+                <div className="px-2 py-1 flex items-center gap-1 border-b border-border/70 mb-1">
+                  <button
+                    type="button"
+                    disabled={historyPast.length === 0}
+                    onClick={() => {
+                      closeMenu();
+                      undo();
+                    }}
+                    className="flex-1 h-6 rounded border border-border bg-surface hover:border-accent hover:text-accent text-[11px] font-medium disabled:opacity-35 disabled:pointer-events-none"
+                    title="Geri Al (Ctrl+Z)"
+                  >
+                    Geri Al
+                  </button>
+                  <button
+                    type="button"
+                    disabled={historyFuture.length === 0}
+                    onClick={() => {
+                      closeMenu();
+                      redo();
+                    }}
+                    className="flex-1 h-6 rounded border border-border bg-surface hover:border-accent hover:text-accent text-[11px] font-medium disabled:opacity-35 disabled:pointer-events-none"
+                    title="Yinele (Ctrl+Y)"
+                  >
+                    Yinele
+                  </button>
+                </div>
+
+                {pairText && pairTarget && (
+                  <>
+                    <button
+                      type="button"
+                      className={`${menuBtn} text-emerald-600 font-medium`}
+                      onClick={() => {
+                        closeMenu();
+                        const patch = attachTextShapeToTarget(pairText, pairTarget);
+                        if (patch) {
+                          updateShape(pairText.id, patch);
+                          selectShape(pairText.id, false);
+                          pushToast("success", "Metin seçili yola oturtuldu.");
+                        } else {
+                          pushToast("warning", "Metin seçili yola oturtulamadı.");
+                        }
+                      }}
+                    >
+                      <span>Metni Yola Oturt</span>
+                      <span className="text-[10px] opacity-80">Text to Path</span>
+                    </button>
+                    <div className="my-1 border-t border-border/70" />
+                  </>
+                )}
                 {isLiveText && (
                   <>
                     <button
@@ -7811,13 +9289,72 @@ export function CanvasWorkspace() {
                     <button
                       type="button"
                       className={menuBtn}
+                      disabled={ctxShape.locked}
+                      onClick={handleWeldCtx}
+                    >
+                      <span>Kaynaklandır (Weld)</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={menuBtn}
+                      disabled={ctxShape.locked}
+                      onClick={() => {
+                        closeMenu();
+                        setOffsetModalOpen(true);
+                      }}
+                    >
+                      <span>Kontur (Ofset)...</span>
+                    </button>
+                    {ctxShape.paths.length > 1 && (
+                      <button
+                        type="button"
+                        className={menuBtn}
+                        disabled={ctxShape.locked}
+                        onClick={() => {
+                          closeMenu();
+                          ungroupTextIntoLetters(ctxShape.id);
+                        }}
+                      >
+                        <span>Harflere Ayır</span>
+                        <span className="text-[10px] text-muted">Grubu Dağıt</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className={menuBtn}
+                      disabled={ctxShape.locked}
                       onClick={() => {
                         closeMenu();
                         updateShape(ctxShape.id, { textMeta: undefined });
                       }}
                     >
-                      <span>Metni Yola Çevir</span>
+                      <span>Düz Vektöre Çevir</span>
                     </button>
+                    <div className="my-1 border-t border-border/70" />
+                  </>
+                )}
+                {!isLiveText && ctxShape.type !== "image" && (
+                  <>
+                    <button
+                      type="button"
+                      className={menuBtn}
+                      disabled={ctxShape.locked}
+                      onClick={() => {
+                        closeMenu();
+                        setOffsetModalOpen(true);
+                      }}
+                    >
+                      <span>Kontur (Ofset)...</span>
+                    </button>
+                    {selectedShapeIds.length >= 2 && (
+                      <button
+                        type="button"
+                        className={menuBtn}
+                        onClick={handleWeldCtx}
+                      >
+                        <span>Kaynaklandır (Weld)</span>
+                      </button>
+                    )}
                     <div className="my-1 border-t border-border/70" />
                   </>
                 )}
@@ -7841,7 +9378,7 @@ export function CanvasWorkspace() {
                         setEraseColorShapeId(ctxShape.id);
                       }}
                     >
-                      <span>Arka Plan Temizle (AI / Fırça / Değnek)...</span>
+                      <span>Arka Plan Temizle...</span>
                     </button>
                     {selectedShapeIds.length >= 2 &&
                       shapes.some(
@@ -7946,45 +9483,50 @@ export function CanvasWorkspace() {
                         <span>Kırpmayı Sıfırla</span>
                       </button>
                     )}
-                    {caps.stickerContours &&
-                      (
-                        [
-                          { id: "kiss_die", label: "Sticker Konturu: Kiss + Die" },
-                          { id: "kiss_only", label: "Sticker Konturu: Sadece Kiss-Cut" },
-                          { id: "die_only", label: "Sticker Konturu: Sadece Die-Cut" },
-                        ] as Array<{ id: StickerCutMode; label: string }>
-                      ).map((item) => (
-                        <button
-                          key={item.id}
-                          type="button"
-                          className={menuBtn}
-                          onClick={() => {
-                            closeMenu();
-                            const selImgs = shapes.filter(
-                              (s): s is ImageShape =>
-                                s.type === "image" &&
-                                s.sourceKind !== "gerber_raster" &&
-                                selectedShapeIds.includes(s.id),
-                            );
-                            const targets = selImgs.length > 0 ? selImgs : [ctxShape];
-                            void generateStickerContoursForImages(targets, {
-                              ...DEFAULT_STICKER_CONTOUR_OPTIONS,
-                              cutMode: item.id,
-                            }).then((res) => {
-                              if (res.processedCount > 0) {
-                                pushToast(
-                                  "success",
-                                  `${res.processedCount} görsel için ${STICKER_CUT_MODE_LABELS[item.id]} konturu oluşturuldu (${res.contourCount} yol).`,
+                    {hasStickerGroup && (
+                      <>
+                        {renderGroupHeader("sticker", "Sticker Konturu")}
+                        {openCtxGroup === "sticker" &&
+                          (
+                            [
+                              { id: "kiss_die", label: "Kiss + Die" },
+                              { id: "kiss_only", label: "Sadece Kiss-Cut" },
+                              { id: "die_only", label: "Sadece Die-Cut" },
+                            ] as Array<{ id: StickerCutMode; label: string }>
+                          ).map((item) => (
+                            <button
+                              key={item.id}
+                              type="button"
+                              className={subBtn}
+                              onClick={() => {
+                                closeMenu();
+                                const selImgs = shapes.filter(
+                                  (s): s is ImageShape =>
+                                    s.type === "image" &&
+                                    s.sourceKind !== "gerber_raster" &&
+                                    selectedShapeIds.includes(s.id),
                                 );
-                              } else if (res.firstError) {
-                                pushToast("error", `Sticker kontur hatası: ${res.firstError}`);
-                              }
-                            });
-                          }}
-                        >
-                          <span>{item.label}</span>
-                        </button>
-                      ))}
+                                const targets = selImgs.length > 0 ? selImgs : [ctxShape];
+                                void generateStickerContoursForImages(targets, {
+                                  ...DEFAULT_STICKER_CONTOUR_OPTIONS,
+                                  cutMode: item.id,
+                                }).then((res) => {
+                                  if (res.processedCount > 0) {
+                                    pushToast(
+                                      "success",
+                                      `${res.processedCount} görsel için ${STICKER_CUT_MODE_LABELS[item.id]} konturu oluşturuldu (${res.contourCount} yol).`,
+                                    );
+                                  } else if (res.firstError) {
+                                    pushToast("error", `Sticker kontur hatası: ${res.firstError}`);
+                                  }
+                                });
+                              }}
+                            >
+                              <span>{item.label}</span>
+                            </button>
+                          ))}
+                      </>
+                    )}
                     <button
                       type="button"
                       className={menuBtn}
@@ -8034,16 +9576,19 @@ export function CanvasWorkspace() {
                     <div className="my-1 border-t border-border/70" />
                   </>
                 )}
+
+                {/* Pano Bloğu */}
                 <button
                   type="button"
                   className={menuBtn}
+                  disabled={ctxShape.locked}
                   onClick={() => {
                     closeMenu();
-                    duplicateSelected();
+                    cutSelected();
                   }}
                 >
-                  <span>Çoğalt</span>
-                  <span className="text-[10px] font-mono text-muted">Ctrl+D</span>
+                  <span>Kes</span>
+                  <span className="text-[10px] font-mono text-muted">Ctrl+X</span>
                 </button>
                 <button
                   type="button"
@@ -8059,6 +9604,7 @@ export function CanvasWorkspace() {
                 <button
                   type="button"
                   className={menuBtn}
+                  disabled={clipboardShapes.length === 0}
                   onClick={() => {
                     closeMenu();
                     pasteClipboard();
@@ -8067,7 +9613,32 @@ export function CanvasWorkspace() {
                   <span>Yapıştır</span>
                   <span className="text-[10px] font-mono text-muted">Ctrl+V</span>
                 </button>
+                <button
+                  type="button"
+                  className={menuBtn}
+                  disabled={clipboardShapes.length === 0}
+                  onClick={() => {
+                    closeMenu();
+                    pasteClipboardInPlace();
+                  }}
+                >
+                  <span>Yerine Yapıştır</span>
+                  <span className="text-[10px] font-mono text-muted">Ctrl+Shift+V</span>
+                </button>
+                <button
+                  type="button"
+                  className={menuBtn}
+                  onClick={() => {
+                    closeMenu();
+                    duplicateSelected();
+                  }}
+                >
+                  <span>Çoğalt</span>
+                  <span className="text-[10px] font-mono text-muted">Ctrl+D</span>
+                </button>
+
                 <div className="my-1 border-t border-border/70" />
+
                 {selectedShapeIds.length >= 2 && (
                   <button
                     type="button"
@@ -8105,93 +9676,187 @@ export function CanvasWorkspace() {
                   <span>{ctxShape.locked ? "Kilidi Aç" : "Kilitle"}</span>
                   <span className="text-[10px] font-mono text-muted">Ctrl+L</span>
                 </button>
-                {ctxShape.type !== "image" && ctxShape.type !== "vector" && (
-                  <button
-                    type="button"
-                    className={menuBtn}
-                    onClick={() => {
-                      closeMenu();
-                      convertSelectedToVector();
-                    }}
-                  >
-                    <span>Yola Çevir (Vektör)</span>
-                  </button>
+
+                <div className="my-1 border-t border-border/70" />
+
+                {/* Tıklayınca Açılan Gruplu Alt Menüler */}
+                {showPathGroup && (
+                  <>
+                    {renderGroupHeader("path", "Yol & Birleştirme")}
+                    {openCtxGroup === "path" && (
+                      <>
+                        {selectedShapeIds.length >= 2 && (
+                          <button
+                            type="button"
+                            className={subBtn}
+                            onClick={() => {
+                              closeMenu();
+                              combineSelectedVectors();
+                            }}
+                          >
+                            <span>Birleşik Yol Yap</span>
+                          </button>
+                        )}
+                        {ctxShape.type === "vector" && ctxShape.paths.length > 1 && (
+                          <button
+                            type="button"
+                            className={subBtn}
+                            disabled={ctxShape.locked}
+                            onClick={() => {
+                              closeMenu();
+                              breakApartSelectedVector();
+                            }}
+                          >
+                            <span>Birleşik Yolu Serbest Bırak</span>
+                          </button>
+                        )}
+                        {ctxShape.type !== "vector" && (
+                          <button
+                            type="button"
+                            className={subBtn}
+                            disabled={ctxShape.locked}
+                            onClick={() => {
+                              closeMenu();
+                              convertSelectedToVector();
+                            }}
+                          >
+                            <span>Yola Çevir (Vektör)</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className={subBtn}
+                          onClick={() => {
+                            closeMenu();
+                            setActiveTool("start_point");
+                          }}
+                        >
+                          <span>Başlangıç Noktası</span>
+                          <span className="text-[10px] font-mono text-muted">O</span>
+                        </button>
+                        <button
+                          type="button"
+                          className={subBtn}
+                          disabled={ctxShape.locked}
+                          onClick={() => {
+                            closeMenu();
+                            reverseShapePathDirection(ctxShape.id);
+                          }}
+                        >
+                          <span>Kesim Yönünü Çevir</span>
+                        </button>
+                      </>
+                    )}
+                  </>
                 )}
-                {ctxShape.type !== "image" && (
+
+                {renderGroupHeader("transform", "Döndür & Aynala")}
+                {openCtxGroup === "transform" && (
                   <>
                     <button
                       type="button"
-                      className={menuBtn}
+                      className={subBtn}
+                      disabled={ctxShape.locked}
                       onClick={() => {
                         closeMenu();
-                        setActiveTool("start_point");
+                        mirrorSelected("h");
                       }}
                     >
-                      <span>Başlangıç Noktası</span>
-                      <span className="text-[10px] font-mono text-muted">O</span>
+                      <span>Yatay Aynala</span>
                     </button>
                     <button
                       type="button"
-                      className={menuBtn}
+                      className={subBtn}
+                      disabled={ctxShape.locked}
                       onClick={() => {
                         closeMenu();
-                        reverseShapePathDirection(ctxShape.id);
+                        mirrorSelected("v");
                       }}
                     >
-                      <span>Kesim Yönünü Çevir</span>
+                      <span>Dikey Aynala</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={subBtn}
+                      disabled={ctxShape.locked}
+                      onClick={() => {
+                        closeMenu();
+                        rotateSelected(-90);
+                      }}
+                    >
+                      <span>90° Saat Yönüne</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={subBtn}
+                      disabled={ctxShape.locked}
+                      onClick={() => {
+                        closeMenu();
+                        rotateSelected(90);
+                      }}
+                    >
+                      <span>90° Saat Tersine</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={subBtn}
+                      disabled={ctxShape.locked}
+                      onClick={() => {
+                        closeMenu();
+                        alignSelected("workbed");
+                      }}
+                    >
+                      <span>Çalışma Alanına Ortala</span>
                     </button>
                   </>
                 )}
-                <button
-                  type="button"
-                  className={menuBtn}
-                  onClick={() => {
-                    closeMenu();
-                    rotateSelected(-90);
-                  }}
-                >
-                  <span>90° Saat Yönüne Döndür</span>
-                </button>
-                <button
-                  type="button"
-                  className={menuBtn}
-                  onClick={() => {
-                    closeMenu();
-                    rotateSelected(90);
-                  }}
-                >
-                  <span>90° Saat Tersine Döndür</span>
-                </button>
-                <button
-                  type="button"
-                  className={menuBtn}
-                  onClick={() => {
-                    closeMenu();
-                    mirrorSelected("h");
-                  }}
-                >
-                  <span>Yatay Aynala</span>
-                </button>
-                <button
-                  type="button"
-                  className={menuBtn}
-                  onClick={() => {
-                    closeMenu();
-                    mirrorSelected("v");
-                  }}
-                >
-                  <span>Dikey Aynala</span>
-                </button>
-                <button
-                  type="button"
-                  className={menuBtn}
-                  onClick={() => {
-                    closeMenu();
-                    alignSelected("workbed");
-                  }}
-                >
-                  <span>Çalışma Alanına Ortala</span>
-                </button>
+
+                {renderGroupHeader("zorder", "Sırala (Z-Düzeni)")}
+                {openCtxGroup === "zorder" && (
+                  <>
+                    <button
+                      type="button"
+                      className={subBtn}
+                      onClick={() => {
+                        closeMenu();
+                        reorderSelectedShapes("front");
+                      }}
+                    >
+                      <span>Üste Getir</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={subBtn}
+                      onClick={() => {
+                        closeMenu();
+                        reorderSelectedShapes("forward");
+                      }}
+                    >
+                      <span>Öne Getir</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={subBtn}
+                      onClick={() => {
+                        closeMenu();
+                        reorderSelectedShapes("backward");
+                      }}
+                    >
+                      <span>Geri Gönder</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={subBtn}
+                      onClick={() => {
+                        closeMenu();
+                        reorderSelectedShapes("back");
+                      }}
+                    >
+                      <span>Alta Gönder</span>
+                    </button>
+                  </>
+                )}
+
                 <div className="my-1 border-t border-border/70" />
                 <button
                   type="button"

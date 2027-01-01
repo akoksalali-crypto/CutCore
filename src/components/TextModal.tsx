@@ -3,10 +3,11 @@ import { Type, X } from "lucide-react";
 import { FontPicker } from "./FontPicker";
 import { createShapeId, useAppStore } from "../store/useAppStore";
 import { errorToText, tauriApi } from "../services/tauriApi";
-import { buildVectorShapeFromPolylines, shapeToWorldPolylines } from "../utils/cadGeometry";
+import { buildVectorShapeFromPolylines, getShapeBounds, shapeToWorldPolylines } from "../utils/cadGeometry";
 import type { VectorSubpath } from "../types";
 import { roundMm } from "../utils/coords";
 import { resolveVariableText } from "../utils/variableText";
+import { mapFlatTextToCurve } from "../utils/textOnPath";
 
 function toSvgD(paths: VectorSubpath[]): string {
   return paths
@@ -55,18 +56,44 @@ export function TextModal() {
   const [align, setAlign] = useState<"left" | "center" | "right">("center");
   const [weld, setWeld] = useState(false);
   const [applyToPath, setApplyToPath] = useState(false);
+  const [targetPathShapeId, setTargetPathShapeId] = useState<string>("");
   const [serialStart, setSerialStart] = useState(1);
   const [serialPad, setSerialPad] = useState(3);
-  const [preview, setPreview] = useState<{ paths: VectorSubpath[]; widthMm: number; heightMm: number } | null>(null);
+  const [preview, setPreview] = useState<{
+    paths: VectorSubpath[];
+    widthMm: number;
+    heightMm: number;
+    xMm?: number;
+    yMm?: number;
+    flatPaths: VectorSubpath[];
+    flatWidthMm: number;
+    flatHeightMm: number;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const pathCandidates = useMemo(
+    () =>
+      shapes.filter(
+        (sh) =>
+          sh.id !== editingShape?.id &&
+          sh.type !== "image" &&
+          !(sh.type === "vector" && sh.textMeta),
+      ),
+    [shapes, editingShape?.id],
+  );
+
+  const activeTargetShape = useMemo(() => {
+    if (targetPathShapeId) {
+      return pathCandidates.find((sh) => sh.id === targetPathShapeId) ?? null;
+    }
+    return null;
+  }, [pathCandidates, targetPathShapeId]);
+
   const curveCandidate = useMemo(() => {
-    if (selectedShapeIds.length !== 1) return null;
-    const sh = shapes.find((s) => s.id === selectedShapeIds[0]);
-    if (!sh || sh.type === "image") return null;
-    const polys = shapeToWorldPolylines(sh);
+    if (!activeTargetShape) return null;
+    const polys = shapeToWorldPolylines(activeTargetShape);
     return polys[0] ?? null;
-  }, [shapes, selectedShapeIds]);
+  }, [activeTargetShape]);
 
   useEffect(() => {
     if (!textModalOpen) return;
@@ -94,23 +121,53 @@ export function TextModal() {
     };
   }, [textModalOpen, setTextModalOpen]);
 
-  // Mevcut canlı metin şekli düzenleniyorsa alanları onun textMeta verisiyle doldur
+  // Mevcut canlı metin şekli düzenleniyorsa alanları onun textMeta verisiyle doldur; yeni metinde seçili şekli hedef al
   useEffect(() => {
-    if (!textModalOpen || !editingShape || editingShape.type !== "vector" || !editingShape.textMeta) {
+    if (!textModalOpen) return;
+    if (editingShape && editingShape.type === "vector" && editingShape.textMeta) {
+      const m = editingShape.textMeta;
+      setText(m.text);
+      setFontFamily(m.fontFamily);
+      setHeightMm(m.heightMm);
+      setBold(m.bold);
+      setItalic(m.italic);
+      setLetterSpacingMm(m.letterSpacingMm);
+      setLineSpacing(m.lineSpacing);
+      setAlign(m.align);
+      setWeld(m.weld);
+      if (typeof m.serialStart === "number") setSerialStart(m.serialStart);
+      if (typeof m.serialPad === "number") setSerialPad(m.serialPad);
+
+      const attachedExisting = m.attachedPathShapeId
+        ? pathCandidates.find((sh) => sh.id === m.attachedPathShapeId)
+        : undefined;
+      const companionSelected =
+        selectedShapeIds.length === 2
+          ? pathCandidates.find((sh) => selectedShapeIds.includes(sh.id))
+          : undefined;
+      if (attachedExisting) {
+        setTargetPathShapeId(attachedExisting.id);
+        setApplyToPath(true);
+      } else if (companionSelected) {
+        setTargetPathShapeId(companionSelected.id);
+        setApplyToPath(true);
+      } else {
+        setTargetPathShapeId(pathCandidates[0]?.id ?? "");
+        setApplyToPath(false);
+      }
       return;
     }
-    const m = editingShape.textMeta;
-    setText(m.text);
-    setFontFamily(m.fontFamily);
-    setHeightMm(m.heightMm);
-    setBold(m.bold);
-    setItalic(m.italic);
-    setLetterSpacingMm(m.letterSpacingMm);
-    setLineSpacing(m.lineSpacing);
-    setAlign(m.align);
-    setWeld(m.weld);
-    if (typeof m.serialStart === "number") setSerialStart(m.serialStart);
-    if (typeof m.serialPad === "number") setSerialPad(m.serialPad);
+
+    const selectedTarget =
+      selectedShapeIds.length === 1
+        ? pathCandidates.find((sh) => sh.id === selectedShapeIds[0])
+        : undefined;
+    if (selectedTarget) {
+      setTargetPathShapeId(selectedTarget.id);
+    } else {
+      setTargetPathShapeId(pathCandidates[0]?.id ?? "");
+      setApplyToPath(false);
+    }
   }, [textModalOpen, editingShape?.id]);
 
   const resolvedText = useMemo(
@@ -138,10 +195,44 @@ export function TextModal() {
           lineSpacing,
           align,
           weld,
-          curvePath: applyToPath && curveCandidate ? curveCandidate : null,
+          curvePath: null,
         })
         .then((res) => {
-          setPreview(res);
+          if (applyToPath && curveCandidate) {
+            const sameTarget =
+              editingShape &&
+              editingShape.type === "vector" &&
+              editingShape.textMeta?.attachedPathShapeId === activeTargetShape?.id;
+            const prevMeta = sameTarget ? editingShape.textMeta : null;
+            const mapped = mapFlatTextToCurve(res.paths, curveCandidate, {
+              startOffsetMm: prevMeta?.pathStartOffsetMm ?? 0,
+              normalOffsetMm: prevMeta?.pathNormalOffsetMm ?? 0,
+              flipSide: Boolean(prevMeta?.pathFlipSide),
+              reverse: Boolean(prevMeta?.pathReverse),
+            });
+            if (mapped) {
+              setPreview({
+                paths: mapped.paths,
+                widthMm: mapped.width,
+                heightMm: mapped.height,
+                xMm: mapped.x,
+                yMm: mapped.y,
+                flatPaths: res.paths,
+                flatWidthMm: res.widthMm,
+                flatHeightMm: res.heightMm,
+              });
+              setError(null);
+              return;
+            }
+          }
+          setPreview({
+            paths: res.paths,
+            widthMm: res.widthMm,
+            heightMm: res.heightMm,
+            flatPaths: res.paths,
+            flatWidthMm: res.widthMm,
+            flatHeightMm: res.heightMm,
+          });
           setError(null);
         })
         .catch((err) => {
@@ -178,6 +269,14 @@ export function TextModal() {
       pushToast("warning", error ?? "Eklenecek geçerli metin yolu yok.");
       return;
     }
+    const attachedId = applyToPath && activeTargetShape && curveCandidate ? activeTargetShape.id : null;
+    const prevSameTargetMeta =
+      editingShape &&
+      editingShape.type === "vector" &&
+      attachedId &&
+      editingShape.textMeta?.attachedPathShapeId === attachedId
+        ? editingShape.textMeta
+        : null;
     const textMeta = {
       text,
       fontFamily,
@@ -190,13 +289,24 @@ export function TextModal() {
       weld,
       serialStart,
       serialPad,
-      curvePath: applyToPath && curveCandidate ? curveCandidate : null,
+      curvePath: attachedId && curveCandidate ? curveCandidate : null,
+      attachedPathShapeId: attachedId,
+      pathStartOffsetMm: prevSameTargetMeta?.pathStartOffsetMm ?? 0,
+      pathNormalOffsetMm: prevSameTargetMeta?.pathNormalOffsetMm ?? 0,
+      pathFlipSide: Boolean(prevSameTargetMeta?.pathFlipSide),
+      pathReverse: Boolean(prevSameTargetMeta?.pathReverse),
+      flatPaths: preview.flatPaths,
+      flatWidthMm: preview.flatWidthMm,
+      flatHeightMm: preview.flatHeightMm,
     };
 
     if (editingShape && editingShape.type === "vector") {
       const nextW = Math.max(0.5, roundMm(preview.widthMm));
       const nextH = Math.max(0.5, roundMm(preview.heightMm));
       updateShape(editingShape.id, {
+        ...(attachedId && preview.xMm !== undefined && preview.yMm !== undefined
+          ? { x: roundMm(preview.xMm), y: roundMm(preview.yMm), rotation: 0 }
+          : {}),
         paths: preview.paths,
         width: nextW,
         height: nextH,
@@ -406,16 +516,50 @@ export function TextModal() {
             </div>
           </div>
 
-          {curveCandidate && (
-            <label className="flex items-center gap-2 text-xs text-accent cursor-pointer bg-accent/10 border border-accent/30 rounded px-2.5 py-1.5">
-              <input
-                type="checkbox"
-                checked={applyToPath}
-                onChange={(e) => setApplyToPath(e.target.checked)}
-                className="accent-[var(--lc-accent)]"
-              />
-              <span>Seçili yol boyunca yerleştir (Apply Path to Text)</span>
-            </label>
+          {pathCandidates.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2 text-xs text-accent bg-accent/10 border border-accent/30 rounded px-2.5 py-1.5">
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={applyToPath}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setApplyToPath(checked);
+                    if (checked && !targetPathShapeId && pathCandidates[0]) {
+                      setTargetPathShapeId(pathCandidates[0].id);
+                    }
+                  }}
+                  className="accent-[var(--lc-accent)]"
+                />
+                <span>Yol boyunca yerleştir (Text to Path)</span>
+              </label>
+              {applyToPath && (
+                <select
+                  value={targetPathShapeId}
+                  onChange={(e) => setTargetPathShapeId(e.target.value)}
+                  className="h-6 bg-bg border border-border rounded px-2 text-[11px] text-text ml-auto max-w-[220px]"
+                >
+                  {pathCandidates.map((sh, idx) => {
+                    const typeLabel =
+                      sh.type === "circle"
+                        ? "Daire/Elips"
+                        : sh.type === "rect"
+                          ? "Dikdörtgen"
+                          : sh.type === "line"
+                            ? "Çizgi"
+                            : "Vektör";
+                    const b = getShapeBounds(sh);
+                    const wMm = roundMm(b.maxX - b.minX);
+                    const hMm = roundMm(b.maxY - b.minY);
+                    return (
+                      <option key={sh.id} value={sh.id}>
+                        {idx + 1}. {typeLabel} ({wMm}×{hMm} mm)
+                      </option>
+                    );
+                  })}
+                </select>
+              )}
+            </div>
           )}
         </div>
 

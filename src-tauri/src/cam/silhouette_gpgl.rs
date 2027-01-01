@@ -860,6 +860,7 @@ pub fn build_safe_calibration_test_job(
                 closed: false,
                 custom_start: false,
             }],
+            fill_style: None,
         },
         // 10×10 mm ölçek doğrulama karesi
         CanvasShape::Rect {
@@ -876,6 +877,7 @@ pub fn build_safe_calibration_test_job(
             rotation: 0.0,
             corner_radius: 0.0,
             corner_radii: None,
+            fill_style: None,
         },
     ];
 
@@ -919,6 +921,7 @@ mod tests {
             rotation: 0.0,
             corner_radius: 0.0,
             corner_radii: None,
+            fill_style: None,
         }
     }
 
@@ -1254,6 +1257,7 @@ mod tests {
                     closed: true,
                     custom_start: false,
                 }],
+                fill_style: None,
             }],
             layers: vec![LayerConfig::default()],
         };

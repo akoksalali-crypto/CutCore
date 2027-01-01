@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
   ArrowLeftRight,
@@ -11,14 +11,23 @@ import {
   EyeOff,
   Image as ImageIcon,
   Layers,
+  LayoutGrid,
+  Move,
+  Palette,
+  Pin,
   Plus,
   Printer,
+  RotateCcw,
+  RotateCw,
   ScanLine,
   Scissors,
   Send,
   Settings2,
   SlidersHorizontal,
   Sparkles,
+  Upload,
+  Wrench,
+  X,
 } from "lucide-react";
 import { createShapeId, useAppStore } from "../store/useAppStore";
 import { errorToText, tauriApi } from "../services/tauriApi";
@@ -46,16 +55,76 @@ import {
   generateStickerContoursForImages,
   type StickerCutMode,
 } from "../utils/stickerContour";
+import {
+  CUTTING_MAT_KIND_LABELS,
+  CUTTING_MAT_PRESETS,
+  findCuttingMatPreset,
+} from "../utils/cuttingMatVisual";
+import {
+  BUILTIN_FILL_PATTERNS,
+  DEFAULT_GRADIENT_FILL,
+  DEFAULT_PATTERN_FILL,
+  DEFAULT_SOLID_FILL,
+  GRADIENT_FILL_PRESETS,
+  SOLID_FILL_SWATCHES,
+  getPatternPreviewDataUrl,
+  isFillableShape,
+  resizeImageFileToPatternDataUrl,
+} from "../utils/shapeFillPatterns";
+import {
+  computeRegistrationMarksLayout,
+  countShapesInForbiddenZones,
+} from "../utils/registrationMarks";
+import { DockablePanelCard } from "./DockablePanelCard";
 import { NumericInput } from "./NumericInput";
-import type { ImageShape } from "../types";
+import type { ImageShape, ShapeFillStyle } from "../types";
 
-const MAT_SIZE_PRESETS = [
-  { id: "cameo_12x12", label: 'Cameo 12×12" (305×305 mm)', w: 304.8, h: 304.8 },
-  { id: "cameo_12x24", label: 'Cameo 12×24" (305×610 mm)', w: 304.8, h: 609.6 },
-  { id: "a4", label: "A4 Sayfa (210×297 mm)", w: 210, h: 297 },
-  { id: "a3", label: "A3 Sayfa (297×420 mm)", w: 297, h: 420 },
-  { id: "letter", label: "US Letter (216×279 mm)", w: 215.9, h: 279.4 },
-];
+const PANEL_LAYOUT_KEY = "cutcore-right-panel-layout-v1";
+const PANEL_LABELS: Record<string, string> = {
+  workspace: "Mat & Alan",
+  regmarks: "Hizalama İşaretleri",
+  image: "Görsel & Sticker",
+  fill: "Dolgu Stili",
+  vinyl_tools: "Vinil Araçlar",
+  layers: "Katmanlar",
+};
+
+interface PanelLayoutState {
+  collapsed: Record<string, boolean>;
+  floating: Record<string, boolean>;
+  positions: Record<string, { x: number; y: number }>;
+  zOrder: string[];
+}
+
+function loadPanelLayout(): PanelLayoutState {
+  const defaults: PanelLayoutState = {
+    collapsed: { regmarks: true, vinyl_tools: true },
+    floating: {},
+    positions: {},
+    zOrder: [],
+  };
+  try {
+    const raw = localStorage.getItem(PANEL_LAYOUT_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Partial<PanelLayoutState>;
+    return {
+      collapsed: { ...defaults.collapsed, ...(parsed.collapsed ?? {}) },
+      floating: parsed.floating ?? {},
+      positions: parsed.positions ?? {},
+      zOrder: Array.isArray(parsed.zOrder) ? parsed.zOrder : [],
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+function savePanelLayout(layout: PanelLayoutState): void {
+  try {
+    localStorage.setItem(PANEL_LAYOUT_KEY, JSON.stringify(layout));
+  } catch {
+    // ignore storage errors
+  }
+}
 
 export function CutCoreRightPanel() {
   const {
@@ -69,6 +138,13 @@ export function CutCoreRightPanel() {
     setMachineSettings,
     workspaceMaterial,
     setWorkspaceMaterial,
+    cuttingMatId,
+    setCuttingMatId,
+    showCuttingMat,
+    setShowCuttingMat,
+    registrationMarks,
+    setRegistrationMarks,
+    resetRegistrationMarks,
     labelGrid,
     commitAtomicCanvasState,
     materialPreviewMode,
@@ -83,6 +159,9 @@ export function CutCoreRightPanel() {
     selectShapes,
     moveSelectedToLayer,
     updateShape,
+    updateShapeSilent,
+    patternPanMode,
+    setPatternPanMode,
     setCropImageShapeId,
     setEraseColorShapeId,
     setTraceModalOpen,
@@ -101,6 +180,69 @@ export function CutCoreRightPanel() {
   const [busyTrim, setBusyTrim] = useState(false);
   const [busyMask, setBusyMask] = useState(false);
   const [keepMaskCutLine, setKeepMaskCutLine] = useState(true);
+  const [regMoreOpen, setRegMoreOpen] = useState(false);
+  const [panelLayout, setPanelLayout] = useState<PanelLayoutState>(() => loadPanelLayout());
+  const updatePanelLayout = (fn: (prev: PanelLayoutState) => PanelLayoutState) => {
+    setPanelLayout((prev) => {
+      const next = fn(prev);
+      savePanelLayout(next);
+      return next;
+    });
+  };
+  const togglePanelCollapse = (id: string) =>
+    updatePanelLayout((prev) => ({
+      ...prev,
+      collapsed: { ...prev.collapsed, [id]: !prev.collapsed[id] },
+    }));
+  const togglePanelFloat = (id: string) =>
+    updatePanelLayout((prev) => {
+      const nextFloat = !prev.floating[id];
+      const nextPos = { ...prev.positions };
+      if (nextFloat && !nextPos[id]) {
+        const floatCount = Object.values(prev.floating).filter(Boolean).length;
+        const baseX = Math.max(24, window.innerWidth - 340 - 300 - (floatCount % 3) * 26);
+        const baseY = Math.max(56, 72 + (floatCount % 4) * 32);
+        nextPos[id] = { x: baseX, y: baseY };
+      }
+      const nextZ = nextFloat
+        ? [...prev.zOrder.filter((z) => z !== id), id]
+        : prev.zOrder.filter((z) => z !== id);
+      return {
+        ...prev,
+        floating: { ...prev.floating, [id]: nextFloat },
+        positions: nextPos,
+        zOrder: nextZ,
+        collapsed: nextFloat ? { ...prev.collapsed, [id]: false } : prev.collapsed,
+      };
+    });
+  const focusFloatingPanel = (id: string) =>
+    updatePanelLayout((prev) => ({
+      ...prev,
+      zOrder: [...prev.zOrder.filter((z) => z !== id), id],
+    }));
+  const moveFloatingPanel = (id: string, pos: { x: number; y: number }) =>
+    updatePanelLayout((prev) => ({
+      ...prev,
+      positions: { ...prev.positions, [id]: pos },
+    }));
+  const dockAllPanels = () =>
+    updatePanelLayout((prev) => ({ ...prev, floating: {}, zOrder: [] }));
+  const getPanelZ = (id: string) => {
+    const idx = panelLayout.zOrder.indexOf(id);
+    return 35 + Math.min(9, idx >= 0 ? idx : 0);
+  };
+  const floatingIds = Object.keys(panelLayout.floating).filter((k) => panelLayout.floating[k]);
+  const [fillTabOverride, setFillTabOverride] = useState<"solid" | "gradient" | "pattern">("pattern");
+  const patternFileRef = useRef<HTMLInputElement | null>(null);
+  const fillSliderPreRef = useRef<Array<{ id: string; fillStyle: ShapeFillStyle | undefined }> | null>(null);
+  const patternThumbs = useMemo(
+    () =>
+      BUILTIN_FILL_PATTERNS.map((p) => ({
+        ...p,
+        url: getPatternPreviewDataUrl(p.id),
+      })),
+    [],
+  );
 
   const [weedOpen, setWeedOpen] = useState(false);
   const [weedMarginMm, setWeedMarginMm] = useState(4);
@@ -123,6 +265,55 @@ export function CutCoreRightPanel() {
       : selectedImages.length === 1
         ? selectedImages[0]
         : null;
+
+  const fillableSelected = shapes.filter(
+    (s): s is Exclude<typeof s, { type: "line" } | { type: "image" }> =>
+      selectedShapeIds.includes(s.id) && !s.locked && isFillableShape(s),
+  );
+  const primaryFillable = fillableSelected[0] ?? null;
+  const activeFillStyle = primaryFillable?.fillStyle;
+  const effectiveFillTab: "solid" | "gradient" | "pattern" =
+    activeFillStyle?.kind === "solid" ||
+    activeFillStyle?.kind === "gradient" ||
+    activeFillStyle?.kind === "pattern"
+      ? activeFillStyle.kind
+      : fillTabOverride;
+
+  const applyFillToSelected = (
+    next: ShapeFillStyle | undefined | ((cur: ShapeFillStyle | undefined) => ShapeFillStyle),
+    silent = false,
+  ) => {
+    if (fillableSelected.length === 0) return;
+    if (silent && !fillSliderPreRef.current) {
+      fillSliderPreRef.current = fillableSelected.map((sh) => ({ id: sh.id, fillStyle: sh.fillStyle }));
+    }
+    for (const sh of fillableSelected) {
+      const value = typeof next === "function" ? next(sh.fillStyle) : next;
+      if (silent) {
+        updateShapeSilent(sh.id, { fillStyle: value });
+      } else {
+        updateShape(sh.id, { fillStyle: value });
+      }
+    }
+    if (!next && patternPanMode) {
+      setPatternPanMode(false);
+    }
+  };
+
+  const commitFillSlider = () => {
+    const pre = fillSliderPreRef.current;
+    fillSliderPreRef.current = null;
+    if (!pre) return;
+    const latest = useAppStore.getState().shapes;
+    for (const item of pre) {
+      const cur = latest.find((s) => s.id === item.id);
+      if (cur && cur.type !== "line" && cur.type !== "image") {
+        const finalFill = cur.fillStyle;
+        updateShapeSilent(item.id, { fillStyle: item.fillStyle });
+        updateShape(item.id, { fillStyle: finalFill });
+      }
+    }
+  };
 
   const handleApplyMaskToImage = async (
     img: ImageShape,
@@ -200,10 +391,16 @@ export function CutCoreRightPanel() {
     return map;
   }, [shapes]);
 
+  const activeMatPreset = useMemo(
+    () => findCuttingMatPreset(cuttingMatId, workWidthMm, workHeightMm),
+    [cuttingMatId, workWidthMm, workHeightMm],
+  );
   const currentMatId =
-    MAT_SIZE_PRESETS.find(
-      (p) => Math.abs(p.w - workWidthMm) < 0.5 && Math.abs(p.h - workHeightMm) < 0.5,
-    )?.id ?? "custom";
+    activeMatPreset &&
+    Math.abs(activeMatPreset.w - workWidthMm) < 0.5 &&
+    Math.abs(activeMatPreset.h - workHeightMm) < 0.5
+      ? activeMatPreset.id
+      : "custom";
 
   const currentMaterialSizeId =
     Math.abs(workspaceMaterial.widthMm - workWidthMm) < 0.5 &&
@@ -452,15 +649,64 @@ export function CutCoreRightPanel() {
       .finally(() => setBusySticker(false));
   };
 
+  const regZoneWarningCount = useMemo(() => {
+    if (!registrationMarks.enabled || shapes.length === 0) return 0;
+    const sheetBounds = workspaceMaterial.enabled
+      ? { minX: matBounds.minX, minY: matBounds.minY, maxX: matBounds.maxX, maxY: matBounds.maxY }
+      : { minX: 0, minY: 0, maxX: workWidthMm, maxY: workHeightMm };
+    const layout = computeRegistrationMarksLayout(sheetBounds, registrationMarks);
+    const vis = new Set(layers.filter((l) => l.visible).map((l) => l.id));
+    return countShapesInForbiddenZones(shapes, vis, layout);
+  }, [registrationMarks, shapes, layers, workspaceMaterial.enabled, matBounds, workWidthMm, workHeightMm]);
+
   return (
     <aside className="w-[320px] shrink-0 bg-panel border-l border-border flex flex-col overflow-y-auto p-3 space-y-3 text-xs">
+      {/* Yüzen panel geri çağırma çubuğu */}
+      {floatingIds.length > 0 && (
+        <div className="rounded-lg border border-accent/35 bg-accent/5 p-2 space-y-1.5">
+          <div className="flex items-center justify-between text-[10px]">
+            <span className="font-semibold text-accent">Yüzen Paneller ({floatingIds.length})</span>
+            <button
+              type="button"
+              onClick={dockAllPanels}
+              className="text-muted hover:text-text underline"
+            >
+              Tümünü Sabitle
+            </button>
+          </div>
+          <div className="flex flex-wrap gap-1">
+            {floatingIds.map((fid) => (
+              <button
+                key={fid}
+                type="button"
+                onClick={() => togglePanelFloat(fid)}
+                className="h-5 px-1.5 rounded border border-border bg-panel hover:border-accent text-[10px] text-text flex items-center gap-1"
+                title="Sağ panele geri sabitle"
+              >
+                <Pin className="w-2.5 h-2.5 text-accent" />
+                <span>{PANEL_LABELS[fid] ?? fid}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* 1. Mat & Çalışma Alanı */}
-      <section className="rounded-xl border border-border bg-surface/60 p-3 space-y-2.5">
-        <div className="flex items-center justify-between">
-          <span className="text-[11px] font-bold uppercase tracking-wide text-muted">
-            Mat &amp; Çalışma Alanı
-          </span>
-          <label className="flex items-center gap-1.5 text-[10px] text-text cursor-pointer">
+      <DockablePanelCard
+        id="workspace"
+        title="Mat & Çalışma Alanı"
+        icon={<LayoutGrid className="w-3.5 h-3.5 text-accent" />}
+        accentClass="text-muted"
+        collapsed={Boolean(panelLayout.collapsed.workspace)}
+        onToggleCollapse={() => togglePanelCollapse("workspace")}
+        floating={Boolean(panelLayout.floating.workspace)}
+        onToggleFloat={() => togglePanelFloat("workspace")}
+        position={panelLayout.positions.workspace ?? { x: 40, y: 80 }}
+        onMovePosition={(pos) => moveFloatingPanel("workspace", pos)}
+        zIndex={getPanelZ("workspace")}
+        onFocusFloat={() => focusFloatingPanel("workspace")}
+        headerRight={
+          <label className="flex items-center gap-1 text-[10px] text-text cursor-pointer mr-0.5">
             <input
               type="checkbox"
               checked={Boolean(machineSettings.vinyl?.mirrorHorizontal)}
@@ -471,20 +717,20 @@ export function CutCoreRightPanel() {
               }
               className="accent-[var(--lc-accent)]"
             />
-            <span>HTV Ayna</span>
+            <span>HTV</span>
           </label>
-        </div>
-
+        }
+      >
         <select
           value={currentMatId}
           onChange={(e) => {
-            const found = MAT_SIZE_PRESETS.find((p) => p.id === e.target.value);
+            const found = CUTTING_MAT_PRESETS.find((p) => p.id === e.target.value);
             if (!found) return;
-            setMachineSettings({ workWidthMm: found.w, workHeightMm: found.h });
+            setCuttingMatId(found.id);
           }}
           className="w-full h-7 rounded-md bg-panel border border-border px-2 text-[11px] text-text"
         >
-          {MAT_SIZE_PRESETS.map((p) => (
+          {CUTTING_MAT_PRESETS.map((p) => (
             <option key={p.id} value={p.id}>
               {p.label}
             </option>
@@ -495,6 +741,28 @@ export function CutCoreRightPanel() {
             </option>
           )}
         </select>
+
+        {activeMatPreset && (
+          <div className="flex items-center justify-between gap-2 text-[10px]">
+            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-panel border border-border text-text font-medium">
+              <span
+                className="w-2.5 h-2.5 rounded-sm border border-black/25 shrink-0"
+                style={{ backgroundColor: activeMatPreset.swatchHex }}
+              />
+              <span>{CUTTING_MAT_KIND_LABELS[activeMatPreset.kind]}</span>
+              <span className="text-muted">· {activeMatPreset.gridUnit === "inch" ? 'inç' : 'mm'}</span>
+            </span>
+            <label className="flex items-center gap-1.5 text-muted hover:text-text cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={showCuttingMat}
+                onChange={(e) => setShowCuttingMat(e.target.checked)}
+                className="accent-[var(--lc-accent)]"
+              />
+              <span>Mat Görseli</span>
+            </label>
+          </div>
+        )}
 
         <div className="grid grid-cols-2 gap-2">
           <label className="space-y-0.5">
@@ -793,20 +1061,259 @@ export function CutCoreRightPanel() {
             <span>Gönder</span>
           </button>
         </div>
-      </section>
+      </DockablePanelCard>
+
+      {/* 1.5. Hizalama İşaretleri (Print & Cut — Tasarım Tuvaliyle Senkron) */}
+      <DockablePanelCard
+        id="regmarks"
+        title="Hizalama İşaretleri"
+        icon={<Printer className="w-3.5 h-3.5 text-rose-500" />}
+        badge={registrationMarks.enabled ? "Açık" : null}
+        accentClass={registrationMarks.enabled ? "text-text" : "text-muted"}
+        cardClass={registrationMarks.enabled ? "border-rose-500/40 bg-rose-500/5" : "border-border bg-surface/60"}
+        collapsed={Boolean(panelLayout.collapsed.regmarks)}
+        onToggleCollapse={() => togglePanelCollapse("regmarks")}
+        floating={Boolean(panelLayout.floating.regmarks)}
+        onToggleFloat={() => togglePanelFloat("regmarks")}
+        position={panelLayout.positions.regmarks ?? { x: 80, y: 110 }}
+        onMovePosition={(pos) => moveFloatingPanel("regmarks", pos)}
+        zIndex={getPanelZ("regmarks")}
+        onFocusFloat={() => focusFloatingPanel("regmarks")}
+      >
+        <label className="flex items-center gap-2 text-[11px] font-medium text-text cursor-pointer select-none">
+          <input
+            type="checkbox"
+            checked={registrationMarks.enabled}
+            onChange={(e) => setRegistrationMarks({ enabled: e.target.checked })}
+            className="rounded accent-rose-500"
+          />
+          <span>Hizalama İşaretlerini Etkinleştir</span>
+        </label>
+
+        <div className="space-y-2 text-[11px]">
+          <div className="grid grid-cols-2 gap-1">
+            {(
+              [
+                { id: "silhouette_3", label: "Silhouette 3 Köşe" },
+                { id: "four_corner", label: "4 Köşe" },
+              ] as const
+            ).map((st) => (
+              <button
+                key={st.id}
+                type="button"
+                onClick={() => setRegistrationMarks({ style: st.id })}
+                className={`h-6 rounded border text-[10px] font-medium ${
+                  registrationMarks.style === st.id
+                    ? "border-rose-500 bg-rose-500/15 text-rose-700 font-semibold"
+                    : "border-border bg-panel text-muted hover:text-text"
+                }`}
+              >
+                {st.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="space-y-1">
+            <div className="flex items-center justify-between text-[10px] text-muted">
+              <span>Uzunluk</span>
+              <span className="font-mono text-text">{registrationMarks.lengthMm.toFixed(1)} mm</span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <input
+                type="range"
+                min={5}
+                max={35}
+                step={0.5}
+                value={registrationMarks.lengthMm}
+                onChange={(e) => setRegistrationMarks({ lengthMm: Number(e.target.value) })}
+                className="flex-1 accent-rose-500"
+              />
+              <NumericInput
+                min={5}
+                max={40}
+                step={0.5}
+                value={registrationMarks.lengthMm}
+                onChange={(v) => setRegistrationMarks({ lengthMm: v })}
+                className="w-12 h-6 rounded bg-panel border border-border px-1 font-mono text-[10px] text-right text-text"
+              />
+            </div>
+          </div>
+
+          <div className="space-y-1">
+            <div className="flex items-center justify-between text-[10px] text-muted">
+              <span>Kalınlık</span>
+              <span className="font-mono text-text">{registrationMarks.thicknessMm.toFixed(2)} mm</span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <input
+                type="range"
+                min={0.3}
+                max={1.5}
+                step={0.05}
+                value={registrationMarks.thicknessMm}
+                onChange={(e) => setRegistrationMarks({ thicknessMm: Number(e.target.value) })}
+                className="flex-1 accent-rose-500"
+              />
+              <NumericInput
+                min={0.3}
+                max={1.5}
+                step={0.05}
+                value={registrationMarks.thicknessMm}
+                onChange={(v) => setRegistrationMarks({ thicknessMm: v })}
+                className="w-12 h-6 rounded bg-panel border border-border px-1 font-mono text-[10px] text-right text-text"
+              />
+            </div>
+          </div>
+
+          <div className="space-y-1">
+            <div className="flex items-center justify-between text-[10px] text-muted">
+              <span>Ek / Kenar Payı</span>
+              <span className="font-mono text-text">{registrationMarks.insetMm.toFixed(1)} mm</span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <input
+                type="range"
+                min={6}
+                max={35}
+                step={0.5}
+                value={registrationMarks.insetMm}
+                onChange={(e) =>
+                  setRegistrationMarks({
+                    insetMm: Number(e.target.value),
+                    bottomInsetMm: Number(e.target.value),
+                  })
+                }
+                className="flex-1 accent-rose-500"
+              />
+              <NumericInput
+                min={6}
+                max={40}
+                step={0.5}
+                value={registrationMarks.insetMm}
+                onChange={(v) => setRegistrationMarks({ insetMm: v, bottomInsetMm: v })}
+                className="w-12 h-6 rounded bg-panel border border-border px-1 font-mono text-[10px] text-right text-text"
+              />
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setRegMoreOpen((v) => !v)}
+            className="flex items-center gap-1 text-[10px] text-muted hover:text-text font-medium"
+          >
+            {regMoreOpen ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
+            <span>Daha Fazla Ayar</span>
+          </button>
+          {regMoreOpen && (
+            <div className="space-y-1 pl-2 border-l-2 border-border">
+              <div className="flex items-center justify-between text-[10px] text-muted">
+                <span>Alt Kenar Payı</span>
+                <span className="font-mono text-text">{registrationMarks.bottomInsetMm.toFixed(1)} mm</span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="range"
+                  min={6}
+                  max={45}
+                  step={0.5}
+                  value={registrationMarks.bottomInsetMm}
+                  onChange={(e) => setRegistrationMarks({ bottomInsetMm: Number(e.target.value) })}
+                  className="flex-1 accent-rose-500"
+                />
+                <NumericInput
+                  min={6}
+                  max={50}
+                  step={0.5}
+                  value={registrationMarks.bottomInsetMm}
+                  onChange={(v) => setRegistrationMarks({ bottomInsetMm: v })}
+                  className="w-12 h-6 rounded bg-panel border border-border px-1 font-mono text-[10px] text-right text-text"
+                />
+              </div>
+            </div>
+          )}
+
+          {registrationMarks.enabled && regZoneWarningCount > 0 && (
+            <div className="rounded-md px-2 py-1 text-[10px] font-medium border border-amber-500/60 bg-amber-500/10 text-amber-700">
+              {regZoneWarningCount} nesne taralı sensör yasak bölgesine taşıyor.
+            </div>
+          )}
+
+          <div className="grid grid-cols-2 gap-1.5 pt-0.5">
+            <button
+              type="button"
+              onClick={resetRegistrationMarks}
+              className="h-7 rounded-md border border-border bg-panel hover:border-accent text-[10px] text-text flex items-center justify-center gap-1"
+            >
+              <RotateCcw className="w-3 h-3" />
+              <span>Varsayılanlar</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveWorkspaceTab("printcut")}
+              className="h-7 rounded-md border border-rose-500/50 bg-rose-500/10 hover:bg-rose-500/20 text-[10px] font-semibold text-rose-700 flex items-center justify-center gap-1"
+            >
+              <Printer className="w-3 h-3" />
+              <span>Yazdır</span>
+            </button>
+          </div>
+
+          <div className="pt-1.5 border-t border-border/60 space-y-1.5">
+            <label className="flex items-center gap-2 text-[11px] text-text cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={registrationMarks.bleedEnabled}
+                onChange={(e) => setRegistrationMarks({ bleedEnabled: e.target.checked })}
+                className="rounded accent-rose-500"
+              />
+              <span>Taşmayı Etkinleştir (Bleed)</span>
+            </label>
+            {registrationMarks.bleedEnabled && (
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="range"
+                  min={0.1}
+                  max={5.0}
+                  step={0.1}
+                  value={registrationMarks.bleedMm}
+                  onChange={(e) => setRegistrationMarks({ bleedMm: Number(e.target.value) })}
+                  className="flex-1 accent-rose-500"
+                />
+                <NumericInput
+                  min={0.1}
+                  max={5.0}
+                  step={0.1}
+                  value={registrationMarks.bleedMm}
+                  onChange={(v) => setRegistrationMarks({ bleedMm: v })}
+                  className="w-12 h-6 rounded bg-panel border border-border px-1 font-mono text-[10px] text-right text-text"
+                />
+              </div>
+            )}
+          </div>
+        </div>
+      </DockablePanelCard>
 
       {/* 2. Seçili Görsel Araçları */}
       {selectedImage && (
-        <section className="rounded-xl border border-accent/40 bg-accent/5 p-3 space-y-2.5">
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-bold uppercase tracking-wide text-accent flex items-center gap-1.5">
-              <ImageIcon className="w-3.5 h-3.5" />
-              Görsel &amp; Sticker
+        <DockablePanelCard
+          id="image"
+          title="Görsel & Sticker"
+          icon={<ImageIcon className="w-3.5 h-3.5 text-accent" />}
+          accentClass="text-accent"
+          cardClass="border-accent/40 bg-accent/5"
+          collapsed={Boolean(panelLayout.collapsed.image)}
+          onToggleCollapse={() => togglePanelCollapse("image")}
+          floating={Boolean(panelLayout.floating.image)}
+          onToggleFloat={() => togglePanelFloat("image")}
+          position={panelLayout.positions.image ?? { x: 110, y: 140 }}
+          onMovePosition={(pos) => moveFloatingPanel("image", pos)}
+          zIndex={getPanelZ("image")}
+          onFocusFloat={() => focusFloatingPanel("image")}
+          headerRight={
+            <span className="text-[10px] font-mono text-muted mr-0.5">
+              {selectedImage.width.toFixed(0)}×{selectedImage.height.toFixed(0)}
             </span>
-            <span className="text-[10px] font-mono text-muted">
-              {selectedImage.width.toFixed(0)}×{selectedImage.height.toFixed(0)} mm
-            </span>
-          </div>
+          }
+        >
 
           <div className="grid grid-cols-3 gap-1.5">
             <button
@@ -963,14 +1470,573 @@ export function CutCoreRightPanel() {
               {busySticker ? "Üretiliyor..." : `${STICKER_CUT_MODE_LABELS[stickerCutMode]} Oluştur`}
             </button>
           </div>
-        </section>
+        </DockablePanelCard>
+      )}
+
+      {/* 2.5. Dolgu Stili (Düz Renk / Gradyan / Desen) */}
+      {fillableSelected.length > 0 && primaryFillable && (
+        <DockablePanelCard
+          id="fill"
+          title="Dolgu Stili"
+          icon={<Palette className="w-3.5 h-3.5 text-emerald-600" />}
+          accentClass="text-emerald-700"
+          cardClass="border-emerald-500/40 bg-emerald-500/5"
+          collapsed={Boolean(panelLayout.collapsed.fill)}
+          onToggleCollapse={() => togglePanelCollapse("fill")}
+          floating={Boolean(panelLayout.floating.fill)}
+          onToggleFloat={() => togglePanelFloat("fill")}
+          position={panelLayout.positions.fill ?? { x: 140, y: 120 }}
+          onMovePosition={(pos) => moveFloatingPanel("fill", pos)}
+          zIndex={getPanelZ("fill")}
+          onFocusFloat={() => focusFloatingPanel("fill")}
+          headerRight={
+            activeFillStyle && activeFillStyle.kind !== "none" ? (
+              <button
+                type="button"
+                onClick={() => applyFillToSelected(undefined)}
+                className="h-5 px-1.5 rounded border border-border bg-panel hover:border-rose-500 text-[10px] text-rose-600 flex items-center gap-0.5 mr-0.5"
+                title="Dolguyu temizle"
+              >
+                <X className="w-2.5 h-2.5" />
+              </button>
+            ) : undefined
+          }
+        >
+
+          {/* 3 Sekme: Düz Renk / Gradyan / Desen */}
+          <div className="grid grid-cols-3 gap-1">
+            {(
+              [
+                { id: "solid", label: "Düz Renk" },
+                { id: "gradient", label: "Gradyan" },
+                { id: "pattern", label: "Desen" },
+              ] as const
+            ).map((tab) => {
+              const active = effectiveFillTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => {
+                    setFillTabOverride(tab.id);
+                    if (tab.id === "solid") {
+                      applyFillToSelected((cur) => ({
+                        ...DEFAULT_SOLID_FILL,
+                        ...(cur?.kind === "solid" ? cur : {}),
+                        transparencyPct: cur?.transparencyPct ?? 0,
+                        kind: "solid",
+                      }));
+                    } else if (tab.id === "gradient") {
+                      applyFillToSelected((cur) => ({
+                        ...DEFAULT_GRADIENT_FILL,
+                        ...(cur?.kind === "gradient" ? cur : {}),
+                        transparencyPct: cur?.transparencyPct ?? 0,
+                        kind: "gradient",
+                      }));
+                    } else {
+                      applyFillToSelected((cur) => ({
+                        ...DEFAULT_PATTERN_FILL,
+                        ...(cur?.kind === "pattern" ? cur : {}),
+                        transparencyPct: cur?.transparencyPct ?? 0,
+                        kind: "pattern",
+                      }));
+                    }
+                  }}
+                  className={`h-7 rounded-md border text-[11px] font-medium transition-colors ${
+                    active
+                      ? "border-emerald-500 bg-emerald-500/20 text-emerald-700 font-semibold"
+                      : "border-border bg-panel text-muted hover:text-text"
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Düz Renk Sekmesi */}
+          {effectiveFillTab === "solid" && (
+            <div className="space-y-2">
+              <div className="grid grid-cols-8 gap-1">
+                {SOLID_FILL_SWATCHES.map((sw) => {
+                  const sel =
+                    activeFillStyle?.kind === "solid" &&
+                    (activeFillStyle.colorHex || "").toUpperCase() === sw.hex.toUpperCase();
+                  return (
+                    <button
+                      key={sw.hex}
+                      type="button"
+                      title={sw.label}
+                      onClick={() =>
+                        applyFillToSelected((cur) => ({
+                          ...DEFAULT_SOLID_FILL,
+                          transparencyPct: cur?.transparencyPct ?? 0,
+                          colorHex: sw.hex,
+                        }))
+                      }
+                      style={{ backgroundColor: sw.hex }}
+                      className={`h-5 rounded border transition-transform ${
+                        sel ? "border-emerald-600 ring-2 ring-emerald-400 scale-105" : "border-border/80"
+                      }`}
+                    />
+                  );
+                })}
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  type="color"
+                  value={activeFillStyle?.colorHex || DEFAULT_SOLID_FILL.colorHex}
+                  onChange={(e) =>
+                    applyFillToSelected(
+                      (cur) => ({
+                        ...DEFAULT_SOLID_FILL,
+                        transparencyPct: cur?.transparencyPct ?? 0,
+                        colorHex: e.target.value,
+                      }),
+                      true,
+                    )
+                  }
+                  onBlur={commitFillSlider}
+                  className="w-8 h-6 rounded border border-border bg-panel cursor-pointer"
+                />
+                <span className="text-[11px] font-mono text-muted uppercase">
+                  {activeFillStyle?.colorHex || DEFAULT_SOLID_FILL.colorHex}
+                </span>
+              </div>
+            </div>
+          )}
+
+          {/* Gradyan Sekmesi */}
+          {effectiveFillTab === "gradient" && (
+            <div className="space-y-2">
+              <div className="grid grid-cols-4 gap-1">
+                {GRADIENT_FILL_PRESETS.map((gp) => (
+                  <button
+                    key={gp.id}
+                    type="button"
+                    title={gp.label}
+                    onClick={() =>
+                      applyFillToSelected((cur) => ({
+                        kind: "gradient",
+                        transparencyPct: cur?.transparencyPct ?? 0,
+                        gradientType: gp.type,
+                        gradientColor1: gp.color1,
+                        gradientColor2: gp.color2,
+                        gradientAngleDeg: gp.angleDeg,
+                      }))
+                    }
+                    style={{
+                      background:
+                        gp.type === "radial"
+                          ? `radial-gradient(circle, ${gp.color1}, ${gp.color2})`
+                          : `linear-gradient(${gp.angleDeg}deg, ${gp.color1}, ${gp.color2})`,
+                    }}
+                    className="h-6 rounded border border-border/80 hover:scale-[1.03] transition-transform"
+                  />
+                ))}
+              </div>
+              <div className="grid grid-cols-2 gap-1">
+                {(["linear", "radial"] as const).map((gt) => (
+                  <button
+                    key={gt}
+                    type="button"
+                    onClick={() =>
+                      applyFillToSelected((cur) => ({
+                        ...DEFAULT_GRADIENT_FILL,
+                        ...(cur?.kind === "gradient" ? cur : {}),
+                        gradientType: gt,
+                      }))
+                    }
+                    className={`h-6 rounded border text-[10px] ${
+                      (activeFillStyle?.gradientType || "linear") === gt
+                        ? "border-emerald-500 bg-emerald-500/20 text-emerald-700 font-semibold"
+                        : "border-border bg-panel text-muted"
+                    }`}
+                  >
+                    {gt === "linear" ? "Doğrusal" : "Dairesel"}
+                  </button>
+                ))}
+              </div>
+              <div className="flex items-center gap-2">
+                <label className="flex items-center gap-1 text-[10px] text-muted">
+                  <span>1</span>
+                  <input
+                    type="color"
+                    value={activeFillStyle?.gradientColor1 || "#7C3AED"}
+                    onChange={(e) =>
+                      applyFillToSelected(
+                        (cur) => ({
+                          ...DEFAULT_GRADIENT_FILL,
+                          ...(cur?.kind === "gradient" ? cur : {}),
+                          gradientColor1: e.target.value,
+                        }),
+                        true,
+                      )
+                    }
+                    onBlur={commitFillSlider}
+                    className="w-7 h-5 rounded border border-border bg-panel cursor-pointer"
+                  />
+                </label>
+                <label className="flex items-center gap-1 text-[10px] text-muted">
+                  <span>2</span>
+                  <input
+                    type="color"
+                    value={activeFillStyle?.gradientColor2 || "#10B981"}
+                    onChange={(e) =>
+                      applyFillToSelected(
+                        (cur) => ({
+                          ...DEFAULT_GRADIENT_FILL,
+                          ...(cur?.kind === "gradient" ? cur : {}),
+                          gradientColor2: e.target.value,
+                        }),
+                        true,
+                      )
+                    }
+                    onBlur={commitFillSlider}
+                    className="w-7 h-5 rounded border border-border bg-panel cursor-pointer"
+                  />
+                </label>
+                {(activeFillStyle?.gradientType || "linear") === "linear" && (
+                  <label className="flex-1 flex items-center gap-1 text-[10px] text-muted">
+                    <span className="font-mono shrink-0">{Math.round(activeFillStyle?.gradientAngleDeg ?? 45)}°</span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={360}
+                      step={5}
+                      value={activeFillStyle?.gradientAngleDeg ?? 45}
+                      onChange={(e) =>
+                        applyFillToSelected(
+                          (cur) => ({
+                            ...DEFAULT_GRADIENT_FILL,
+                            ...(cur?.kind === "gradient" ? cur : {}),
+                            gradientAngleDeg: Number(e.target.value),
+                          }),
+                          true,
+                        )
+                      }
+                      onPointerUp={commitFillSlider}
+                      onKeyUp={commitFillSlider}
+                      className="flex-1 accent-emerald-500"
+                    />
+                  </label>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Desen Sekmesi */}
+          {effectiveFillTab === "pattern" && (
+            <div className="space-y-2">
+              <div className="grid grid-cols-5 gap-1">
+                {patternThumbs.map((pat) => {
+                  const sel =
+                    activeFillStyle?.kind === "pattern" &&
+                    !activeFillStyle.patternDataUrl &&
+                    (activeFillStyle.patternId || "chevron_blue") === pat.id;
+                  return (
+                    <button
+                      key={pat.id}
+                      type="button"
+                      title={pat.label}
+                      onClick={() =>
+                        applyFillToSelected((cur) => ({
+                          ...DEFAULT_PATTERN_FILL,
+                          ...(cur?.kind === "pattern" ? cur : {}),
+                          kind: "pattern",
+                          patternId: pat.id,
+                          patternDataUrl: undefined,
+                        }))
+                      }
+                      className={`h-8 rounded border overflow-hidden transition-transform ${
+                        sel ? "border-emerald-600 ring-2 ring-emerald-400 scale-[1.04]" : "border-border hover:border-accent"
+                      }`}
+                    >
+                      {pat.url && (
+                        <img
+                          src={pat.url}
+                          alt={pat.label}
+                          className="w-full h-full object-cover"
+                        />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <input
+                ref={patternFileRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = "";
+                  if (!file) return;
+                  void resizeImageFileToPatternDataUrl(file, 512)
+                    .then((url) => {
+                      applyFillToSelected((cur) => ({
+                        ...DEFAULT_PATTERN_FILL,
+                        ...(cur?.kind === "pattern" ? cur : {}),
+                        kind: "pattern",
+                        patternId: "custom",
+                        patternDataUrl: url,
+                      }));
+                      pushToast("success", "Özel desen uygulandı.");
+                    })
+                    .catch((err) => pushToast("error", errorToText(err)));
+                }}
+              />
+              <button
+                type="button"
+                onClick={() => patternFileRef.current?.click()}
+                className="w-full h-7 rounded-md border border-dashed border-emerald-500/60 bg-panel hover:bg-emerald-500/10 text-[11px] text-emerald-700 font-medium flex items-center justify-center gap-1.5"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                <span>Özel Desen Yükle (PNG/JPG)</span>
+              </button>
+            </div>
+          )}
+
+          {/* Şeffaflık (tüm aktif dolgular için) */}
+          {activeFillStyle && activeFillStyle.kind !== "none" && (
+            <div className="space-y-1 pt-1 border-t border-border/60">
+              <div className="flex items-center justify-between text-[10px] text-muted">
+                <span>Şeffaflık</span>
+                <span className="font-mono text-text">{Math.round(activeFillStyle.transparencyPct ?? 0)}%</span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={1}
+                value={activeFillStyle.transparencyPct ?? 0}
+                onChange={(e) =>
+                  applyFillToSelected(
+                    (cur) => ({
+                      ...(cur ?? DEFAULT_SOLID_FILL),
+                      transparencyPct: Number(e.target.value),
+                    }),
+                    true,
+                  )
+                }
+                onPointerUp={commitFillSlider}
+                onKeyUp={commitFillSlider}
+                className="w-full accent-emerald-500"
+              />
+            </div>
+          )}
+
+          {/* Daha Fazla Seçenek (Desen kontrolleri) */}
+          {activeFillStyle?.kind === "pattern" && (
+            <div className="space-y-2 pt-1.5 border-t border-border/60">
+              <div className="text-[10px] font-semibold text-muted uppercase">Daha Fazla Seçenek</div>
+
+              <div className="grid grid-cols-2 gap-1.5 text-[10px]">
+                <div className="space-y-0.5">
+                  <span className="text-muted block">En-Boy Oranı</span>
+                  <div className="grid grid-cols-2 gap-0.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        applyFillToSelected((cur) => ({
+                          ...(cur ?? DEFAULT_PATTERN_FILL),
+                          patternPreserveAspect: false,
+                        }))
+                      }
+                      className={`h-6 rounded border text-[9px] ${
+                        activeFillStyle.patternPreserveAspect === false
+                          ? "border-emerald-500 bg-emerald-500/20 text-emerald-700 font-semibold"
+                          : "border-border bg-panel text-muted"
+                      }`}
+                    >
+                      Esnet
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        applyFillToSelected((cur) => ({
+                          ...(cur ?? DEFAULT_PATTERN_FILL),
+                          patternPreserveAspect: true,
+                        }))
+                      }
+                      className={`h-6 rounded border text-[9px] ${
+                        activeFillStyle.patternPreserveAspect !== false
+                          ? "border-emerald-500 bg-emerald-500/20 text-emerald-700 font-semibold"
+                          : "border-border bg-panel text-muted"
+                      }`}
+                    >
+                      Koru
+                    </button>
+                  </div>
+                </div>
+                <div className="space-y-0.5">
+                  <span className="text-muted block">Yansıtma Deseni</span>
+                  <div className="grid grid-cols-2 gap-0.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        applyFillToSelected((cur) => ({
+                          ...(cur ?? DEFAULT_PATTERN_FILL),
+                          patternMirrorX: !cur?.patternMirrorX,
+                        }))
+                      }
+                      className={`h-6 rounded border text-[9px] ${
+                        activeFillStyle.patternMirrorX
+                          ? "border-emerald-500 bg-emerald-500/20 text-emerald-700 font-semibold"
+                          : "border-border bg-panel text-muted"
+                      }`}
+                    >
+                      Yatay
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        applyFillToSelected((cur) => ({
+                          ...(cur ?? DEFAULT_PATTERN_FILL),
+                          patternMirrorY: !cur?.patternMirrorY,
+                        }))
+                      }
+                      className={`h-6 rounded border text-[9px] ${
+                        activeFillStyle.patternMirrorY
+                          ? "border-emerald-500 bg-emerald-500/20 text-emerald-700 font-semibold"
+                          : "border-border bg-panel text-muted"
+                      }`}
+                    >
+                      Dikey
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[10px] text-muted">
+                  <span>Ölçeklendir</span>
+                  <span className="font-mono text-text">{Math.round(activeFillStyle.patternScalePct ?? 100)}%</span>
+                </div>
+                <input
+                  type="range"
+                  min={25}
+                  max={400}
+                  step={5}
+                  value={activeFillStyle.patternScalePct ?? 100}
+                  onChange={(e) =>
+                    applyFillToSelected(
+                      (cur) => ({
+                        ...(cur ?? DEFAULT_PATTERN_FILL),
+                        patternScalePct: Number(e.target.value),
+                      }),
+                      true,
+                    )
+                  }
+                  onPointerUp={commitFillSlider}
+                  onKeyUp={commitFillSlider}
+                  className="w-full accent-emerald-500"
+                />
+              </div>
+
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  disabled={fillableSelected.length !== 1}
+                  onClick={() => setPatternPanMode(!patternPanMode)}
+                  className={`flex-1 h-7 rounded-md border text-[11px] font-medium flex items-center justify-center gap-1.5 disabled:opacity-40 ${
+                    patternPanMode
+                      ? "border-emerald-600 bg-emerald-600 text-white"
+                      : "border-border bg-panel text-text hover:border-emerald-500"
+                  }`}
+                  title="Aktifken şeklin üzerinde sürükleyerek deseni kaydırın"
+                >
+                  <Move className="w-3.5 h-3.5" />
+                  <span>{patternPanMode ? "Gezdirme Açık" : "Desen Gezdirme"}</span>
+                </button>
+                {((activeFillStyle.patternOffsetXMm ?? 0) !== 0 ||
+                  (activeFillStyle.patternOffsetYMm ?? 0) !== 0) && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      applyFillToSelected((cur) => ({
+                        ...(cur ?? DEFAULT_PATTERN_FILL),
+                        patternOffsetXMm: 0,
+                        patternOffsetYMm: 0,
+                      }))
+                    }
+                    className="h-7 px-2 rounded-md border border-border bg-panel hover:border-emerald-500 text-[10px] font-mono text-muted"
+                    title="Desen kaydırmasını 0,0 sıfırla"
+                  >
+                    0,0
+                  </button>
+                )}
+              </div>
+
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[10px] text-muted">
+                  <span className="flex items-center gap-1">
+                    <RotateCw className="w-3 h-3" /> Döndür / Açı
+                  </span>
+                  <span className="font-mono text-text">{Math.round(activeFillStyle.patternAngleDeg ?? 0)}°</span>
+                </div>
+                <div className="grid grid-cols-4 gap-1">
+                  {[0, 90, 180, 270].map((deg) => (
+                    <button
+                      key={deg}
+                      type="button"
+                      onClick={() =>
+                        applyFillToSelected((cur) => ({
+                          ...(cur ?? DEFAULT_PATTERN_FILL),
+                          patternAngleDeg: deg,
+                        }))
+                      }
+                      className={`h-6 rounded border text-[10px] font-mono ${
+                        Math.round(activeFillStyle.patternAngleDeg ?? 0) % 360 === deg
+                          ? "border-emerald-500 bg-emerald-500/20 text-emerald-700 font-semibold"
+                          : "border-border bg-panel text-muted hover:text-text"
+                      }`}
+                    >
+                      {deg}°
+                    </button>
+                  ))}
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={360}
+                  step={1}
+                  value={activeFillStyle.patternAngleDeg ?? 0}
+                  onChange={(e) =>
+                    applyFillToSelected(
+                      (cur) => ({
+                        ...(cur ?? DEFAULT_PATTERN_FILL),
+                        patternAngleDeg: Number(e.target.value),
+                      }),
+                      true,
+                    )
+                  }
+                  onPointerUp={commitFillSlider}
+                  onKeyUp={commitFillSlider}
+                  className="w-full accent-emerald-500"
+                />
+              </div>
+            </div>
+          )}
+        </DockablePanelCard>
       )}
 
       {/* 3. Hızlı Vinil & Ayıklama Araçları */}
-      <section className="rounded-xl border border-border bg-surface/60 p-3 space-y-2">
-        <div className="text-[11px] font-bold uppercase tracking-wide text-muted">
-          Vinil Hızlı Araçlar
-        </div>
+      <DockablePanelCard
+        id="vinyl_tools"
+        title="Vinil Hızlı Araçlar"
+        icon={<Wrench className="w-3.5 h-3.5 text-muted" />}
+        accentClass="text-muted"
+        collapsed={Boolean(panelLayout.collapsed.vinyl_tools)}
+        onToggleCollapse={() => togglePanelCollapse("vinyl_tools")}
+        floating={Boolean(panelLayout.floating.vinyl_tools)}
+        onToggleFloat={() => togglePanelFloat("vinyl_tools")}
+        position={panelLayout.positions.vinyl_tools ?? { x: 170, y: 180 }}
+        onMovePosition={(pos) => moveFloatingPanel("vinyl_tools", pos)}
+        zIndex={getPanelZ("vinyl_tools")}
+        onFocusFloat={() => focusFloatingPanel("vinyl_tools")}
+      >
         <div className="grid grid-cols-2 gap-1.5">
           <button
             type="button"
@@ -1102,24 +2168,33 @@ export function CutCoreRightPanel() {
             </button>
           </div>
         )}
-      </section>
+      </DockablePanelCard>
 
       {/* 4. Kesim Katmanları */}
-      <section className="rounded-xl border border-border bg-surface/60 p-3 space-y-2">
-        <div className="flex items-center justify-between">
-          <span className="text-[11px] font-bold uppercase tracking-wide text-muted flex items-center gap-1.5">
-            <Layers className="w-3.5 h-3.5 text-accent" />
-            Kesim Katmanları
-          </span>
+      <DockablePanelCard
+        id="layers"
+        title="Kesim Katmanları"
+        icon={<Layers className="w-3.5 h-3.5 text-accent" />}
+        accentClass="text-muted"
+        collapsed={Boolean(panelLayout.collapsed.layers)}
+        onToggleCollapse={() => togglePanelCollapse("layers")}
+        floating={Boolean(panelLayout.floating.layers)}
+        onToggleFloat={() => togglePanelFloat("layers")}
+        position={panelLayout.positions.layers ?? { x: 200, y: 200 }}
+        onMovePosition={(pos) => moveFloatingPanel("layers", pos)}
+        zIndex={getPanelZ("layers")}
+        onFocusFloat={() => focusFloatingPanel("layers")}
+        headerRight={
           <button
             type="button"
             onClick={() => createCustomLayer(`Katman ${layers.length}`)}
-            className="h-6 px-2 rounded-md border border-border bg-panel hover:border-accent text-[10px] text-text flex items-center gap-1"
+            className="h-5 px-1.5 rounded border border-border bg-panel hover:border-accent text-[10px] text-text flex items-center gap-0.5 mr-0.5"
           >
-            <Plus className="w-3 h-3" />
+            <Plus className="w-2.5 h-2.5" />
             <span>Ekle</span>
           </button>
-        </div>
+        }
+      >
 
         <div className="rounded-lg border border-border bg-panel divide-y divide-border/60 max-h-[240px] overflow-y-auto">
           {layers.map((layer) => {
@@ -1249,7 +2324,7 @@ export function CutCoreRightPanel() {
             </div>
           </div>
         )}
-      </section>
+      </DockablePanelCard>
     </aside>
   );
 }

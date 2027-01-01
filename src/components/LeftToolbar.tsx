@@ -1,4 +1,4 @@
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { confirm, open } from "@tauri-apps/plugin-dialog";
 import {
   Circle,
@@ -78,50 +78,88 @@ function ArcToolIcon() {
   );
 }
 
-const DRAW_TOOLS: ToolItem[] = [
-  { id: "select", label: "Seçim / Marquee", shortLabel: "Seç", shortcut: "V", icon: <MousePointer2 className="w-4 h-4" /> },
-  { id: "pen", label: "Kalem / Bezier", shortLabel: "Kalem", shortcut: "P", icon: <PenTool className="w-4 h-4" /> },
-  { id: "freehand", label: "Serbest Çizim (Otomatik Bézier)", shortLabel: "Serbest", shortcut: "H", icon: <Pencil className="w-4 h-4" /> },
-  { id: "rect", label: "Dikdörtgen", shortLabel: "Kare", shortcut: "R", icon: <Square className="w-4 h-4" /> },
-  { id: "circle", label: "Daire / Elips", shortLabel: "Daire", shortcut: "C", icon: <Circle className="w-4 h-4" /> },
-  { id: "line", label: "Çizgi", shortLabel: "Çizgi", shortcut: "L", icon: <Minus className="w-4 h-4" /> },
-  { id: "arc", label: "Yay (Arc)", shortLabel: "Yay", shortcut: "A", icon: <ArcToolIcon /> },
-  { id: "polygon", label: "Çokgen / Yıldız", shortLabel: "Çokgen", shortcut: "G", icon: <Hexagon className="w-4 h-4" /> },
+const SELECT_TOOL: ToolItem = {
+  id: "select",
+  label: "Seçim / Marquee",
+  shortLabel: "Seç",
+  shortcut: "V",
+  icon: <MousePointer2 className="w-4 h-4" />,
+};
+
+interface ToolGroup {
+  id: string;
+  label: string;
+  shortLabel: string;
+  items: ToolItem[];
+}
+
+const TOOL_GROUPS: ToolGroup[] = [
+  {
+    id: "shapes",
+    label: "Şekiller (Kare / Daire / Çokgen)",
+    shortLabel: "Şekiller",
+    items: [
+      { id: "rect", label: "Dikdörtgen", shortLabel: "Kare", shortcut: "R", icon: <Square className="w-4 h-4" /> },
+      { id: "circle", label: "Daire / Elips", shortLabel: "Daire", shortcut: "C", icon: <Circle className="w-4 h-4" /> },
+      { id: "polygon", label: "Çokgen / Yıldız", shortLabel: "Çokgen", shortcut: "G", icon: <Hexagon className="w-4 h-4" /> },
+    ],
+  },
+  {
+    id: "draw",
+    label: "Çizim & Eğriler",
+    shortLabel: "Çizim",
+    items: [
+      { id: "pen", label: "Kalem / Bezier", shortLabel: "Kalem", shortcut: "P", icon: <PenTool className="w-4 h-4" /> },
+      { id: "freehand", label: "Serbest Çizim (Otomatik Bézier)", shortLabel: "Serbest", shortcut: "H", icon: <Pencil className="w-4 h-4" /> },
+      { id: "line", label: "Çizgi", shortLabel: "Çizgi", shortcut: "L", icon: <Minus className="w-4 h-4" /> },
+      { id: "arc", label: "Yay (Arc)", shortLabel: "Yay", shortcut: "A", icon: <ArcToolIcon /> },
+    ],
+  },
 ];
 
-const PATH_EDIT_TOOLS: ToolItem[] = [
-  { id: "edit_nodes", label: "Düğüm Düzenleme", shortLabel: "Düğüm", shortcut: "N", icon: <Waypoints className="w-4 h-4" /> },
+const EDIT_TOOL_GROUPS: ToolGroup[] = [
   {
-    id: "radius",
-    label: "Köşe Radius (Bağımsız)",
-    shortLabel: "Radius",
-    shortcut: "F",
-    icon: <RadiusCornerIcon />,
-    activeClass: "bg-amber-500/20 border-amber-500 text-amber-400",
+    id: "path_edit",
+    label: "Yol & Düğüm Araçları",
+    shortLabel: "Yol",
+    items: [
+      { id: "edit_nodes", label: "Düğüm Düzenleme", shortLabel: "Düğüm", shortcut: "N", icon: <Waypoints className="w-4 h-4" /> },
+      {
+        id: "radius",
+        label: "Köşe Radius (Bağımsız)",
+        shortLabel: "Radius",
+        shortcut: "F",
+        icon: <RadiusCornerIcon />,
+        activeClass: "bg-amber-500/20 border-amber-500 text-amber-400",
+      },
+      {
+        id: "start_point",
+        label: "Başlangıç Noktası",
+        shortLabel: "Başl.",
+        shortcut: "O",
+        icon: <StartPointIcon />,
+        activeClass: "bg-emerald-500/20 border-emerald-500 text-emerald-400",
+      },
+      {
+        id: "tabs",
+        label: "Manuel Sekme (Köprü)",
+        shortLabel: "Sekme",
+        shortcut: "B",
+        icon: (
+          <svg viewBox="0 0 24 24" className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M2 16h6" />
+            <path d="M16 16h6" />
+            <path d="M8 16a4 4 0 0 1 8 0" />
+            <circle cx="12" cy="8" r="2" fill="currentColor" stroke="none" />
+          </svg>
+        ),
+        activeClass: "bg-orange-500/20 border-orange-500 text-orange-400",
+      },
+    ],
   },
-  {
-    id: "start_point",
-    label: "Başlangıç Noktası",
-    shortLabel: "Başl.",
-    shortcut: "O",
-    icon: <StartPointIcon />,
-    activeClass: "bg-emerald-500/20 border-emerald-500 text-emerald-400",
-  },
-  {
-    id: "tabs",
-    label: "Manuel Sekme (Köprü)",
-    shortLabel: "Sekme",
-    shortcut: "B",
-    icon: (
-      <svg viewBox="0 0 24 24" className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-        <path d="M2 16h6" />
-        <path d="M16 16h6" />
-        <path d="M8 16a4 4 0 0 1 8 0" />
-        <circle cx="12" cy="8" r="2" fill="currentColor" stroke="none" />
-      </svg>
-    ),
-    activeClass: "bg-orange-500/20 border-orange-500 text-orange-400",
-  },
+];
+
+const STANDALONE_EDIT_TOOLS: ToolItem[] = [
   {
     id: "virtual_delete",
     label: "Sanal Segment Sil (Corel X)",
@@ -150,6 +188,8 @@ const PATH_EDIT_TOOLS: ToolItem[] = [
   { id: "laser_pos", label: "Lazeri Taşı (Tıkla)", shortLabel: "Taşı", shortcut: "K", icon: <Crosshair className="w-4 h-4" /> },
 ];
 
+const ALL_TOOL_GROUPS: ToolGroup[] = [...TOOL_GROUPS, ...EDIT_TOOL_GROUPS];
+
 export function LeftToolbar({
   orientation = "vertical",
 }: {
@@ -157,6 +197,15 @@ export function LeftToolbar({
 } = {}) {
   const isHoriz = orientation === "horizontal";
   const [busyImport, setBusyImport] = useState(false);
+  const [openGroupId, setOpenGroupId] = useState<string | null>(null);
+  const [flyoutPos, setFlyoutPos] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
+  const [lastToolByGroup, setLastToolByGroup] = useState<Record<string, ToolMode>>({
+    shapes: "rect",
+    draw: "pen",
+    path_edit: "edit_nodes",
+  });
+  const flyoutRef = useRef<HTMLDivElement | null>(null);
+  const toolbarRef = useRef<HTMLElement | null>(null);
 
   const {
     activeTool,
@@ -173,7 +222,6 @@ export function LeftToolbar({
     addShapes,
     replaceShapesWithImport,
     openPcbWizard,
-    setTextModalOpen,
     pushToast,
   } = useAppStore();
 
@@ -543,13 +591,71 @@ export function LeftToolbar({
 
   const showLabels = appSettings.showToolbarLabels;
 
+  // Klavye kısayolu ile araç değiştiğinde ilgili grup ikonunu güncelle
+  useEffect(() => {
+    for (const grp of ALL_TOOL_GROUPS) {
+      if (grp.items.some((item) => item.id === activeTool)) {
+        setLastToolByGroup((prev) =>
+          prev[grp.id] === activeTool ? prev : { ...prev, [grp.id]: activeTool },
+        );
+        break;
+      }
+    }
+  }, [activeTool]);
+
+  // Dışarı tıklama veya Escape ile açık alt menüyü kapat
+  useEffect(() => {
+    if (!openGroupId) return;
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (flyoutRef.current?.contains(target) || toolbarRef.current?.contains(target)) {
+        return;
+      }
+      setOpenGroupId(null);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpenGroupId(null);
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [openGroupId]);
+
+  const toggleGroupFlyout = (groupId: string, btnEl: HTMLButtonElement) => {
+    if (openGroupId === groupId) {
+      setOpenGroupId(null);
+      return;
+    }
+    const rect = btnEl.getBoundingClientRect();
+    const estW = 240;
+    const estH = 56;
+    if (isHoriz) {
+      setFlyoutPos({
+        top: Math.max(8, Math.min(window.innerHeight - estH, rect.bottom + 6)),
+        left: Math.max(8, Math.min(window.innerWidth - estW, rect.left)),
+      });
+    } else {
+      setFlyoutPos({
+        top: Math.max(8, Math.min(window.innerHeight - estH, rect.top)),
+        left: Math.max(8, Math.min(window.innerWidth - estW, rect.right + 6)),
+      });
+    }
+    setOpenGroupId(groupId);
+  };
+
   const renderToolBtn = (tool: ToolItem) => {
     const active = activeTool === tool.id;
     return (
       <button
         key={tool.id}
         type="button"
-        onClick={() => setActiveTool(tool.id)}
+        onClick={() => {
+          setActiveTool(tool.id);
+          setOpenGroupId(null);
+        }}
         title={`${tool.label} (${tool.shortcut})`}
         className={`lc-tool-btn rounded-md flex flex-col items-center justify-center border transition-colors ${
           showLabels ? "px-1 py-0.5" : ""
@@ -565,6 +671,43 @@ export function LeftToolbar({
     );
   };
 
+  const renderGroupTrigger = (group: ToolGroup) => {
+    const lastId = lastToolByGroup[group.id] ?? group.items[0].id;
+    const currentTool = group.items.find((i) => i.id === lastId) ?? group.items[0];
+    const groupActive = group.items.some((i) => i.id === activeTool);
+    const isOpen = openGroupId === group.id;
+    return (
+      <button
+        key={group.id}
+        type="button"
+        onClick={(e) => toggleGroupFlyout(group.id, e.currentTarget)}
+        title={`${group.label} — Alt araçlar için tıklayın (Aktif: ${currentTool.label} · ${currentTool.shortcut})`}
+        className={`relative lc-tool-btn rounded-md flex flex-col items-center justify-center border transition-colors ${
+          showLabels ? "px-1 py-0.5" : ""
+        } ${
+          groupActive
+            ? (currentTool.activeClass ?? "bg-accent/20 border-accent text-accent")
+            : isOpen
+              ? "bg-surface border-accent text-accent"
+              : "bg-surface border-border text-muted hover:text-text hover:border-muted"
+        }`}
+      >
+        {currentTool.icon}
+        {showLabels && (
+          <span className="text-[9px] leading-tight mt-0.5 whitespace-nowrap">
+            {currentTool.shortLabel}
+          </span>
+        )}
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute right-0.5 bottom-0.5 w-0 h-0 border-l-[5px] border-l-transparent border-b-[5px] border-b-current opacity-65"
+        />
+      </button>
+    );
+  };
+
+  const activeFlyoutGroup = ALL_TOOL_GROUPS.find((g) => g.id === openGroupId) ?? null;
+
   const divider = (
     <div
       className={
@@ -575,6 +718,7 @@ export function LeftToolbar({
 
   return (
     <aside
+      ref={toolbarRef}
       style={{
         width: isHoriz ? undefined : "var(--lc-tool-bar-w)",
         height: isHoriz ? "var(--lc-tool-bar-h)" : undefined,
@@ -586,15 +730,21 @@ export function LeftToolbar({
       }`}
     >
       <div className={`flex items-center gap-1 ${isHoriz ? "flex-row" : "flex-col"}`}>
-        {DRAW_TOOLS.map(renderToolBtn)}
+        {renderToolBtn(SELECT_TOOL)}
+        {TOOL_GROUPS.map(renderGroupTrigger)}
 
         <button
           type="button"
-          onClick={() => setTextModalOpen(true)}
-          title="Metin Oluştur — TrueType / SHX Single-Line (T)"
-          className={`lc-tool-btn rounded-md flex flex-col items-center justify-center border bg-surface border-border text-text hover:text-accent hover:border-accent ${
-            showLabels ? "px-1 py-0.5" : ""
-          }`}
+          onClick={() => {
+            setActiveTool("text");
+            setOpenGroupId(null);
+          }}
+          title="Canlı Metin Aracı — Tuvale tıkla ve doğrudan yaz (T)"
+          className={`lc-tool-btn rounded-md flex flex-col items-center justify-center border transition-colors ${
+            activeTool === "text"
+              ? "bg-accent border-accent text-white shadow-sm"
+              : "bg-surface border-border text-text hover:text-accent hover:border-accent"
+          } ${showLabels ? "px-1 py-0.5" : ""}`}
         >
           <Type className="w-4 h-4" />
           {showLabels && <span className="text-[9px] leading-tight mt-0.5">Metin</span>}
@@ -602,7 +752,8 @@ export function LeftToolbar({
 
         {divider}
 
-        {PATH_EDIT_TOOLS.map(renderToolBtn)}
+        {EDIT_TOOL_GROUPS.map(renderGroupTrigger)}
+        {STANDALONE_EDIT_TOOLS.map(renderToolBtn)}
 
         {activeTool === "radius" && (
           <label
@@ -629,47 +780,30 @@ export function LeftToolbar({
         <button
           type="button"
           disabled={busyImport}
-          onClick={handleImportVector}
-          title="SVG / DXF / LBRN2 / PDF / AI / PLT / G-code İçe Aktar"
-          className={`lc-tool-btn rounded-md flex flex-col items-center justify-center border bg-surface border-border text-text hover:text-accent hover:border-accent disabled:opacity-40 ${
-            showLabels ? "px-1 py-0.5" : ""
-          }`}
+          onClick={(e) => toggleGroupFlyout("import", e.currentTarget)}
+          title="İçe Aktar (SVG/DXF, Resim, PCB/Gerber) — Alt menü için tıklayın"
+          className={`relative lc-tool-btn rounded-md flex flex-col items-center justify-center border transition-colors disabled:opacity-40 ${
+            openGroupId === "import"
+              ? "bg-surface border-accent text-accent"
+              : "bg-surface border-border text-text hover:text-accent hover:border-accent"
+          } ${showLabels ? "px-1 py-0.5" : ""}`}
         >
           <FileUp className="w-4 h-4" />
-          {showLabels && <span className="text-[9px] leading-tight mt-0.5">SVG</span>}
-        </button>
-
-        <button
-          type="button"
-          disabled={busyImport}
-          onClick={handleImportImage}
-          title="Görsel (PNG/JPG) İçe Aktar"
-          className={`lc-tool-btn rounded-md flex flex-col items-center justify-center border bg-surface border-border text-text hover:text-accent hover:border-accent disabled:opacity-40 ${
-            showLabels ? "px-1 py-0.5" : ""
-          }`}
-        >
-          <ImagePlus className="w-4 h-4" />
-          {showLabels && <span className="text-[9px] leading-tight mt-0.5">Resim</span>}
-        </button>
-
-        <button
-          type="button"
-          disabled={busyImport}
-          onClick={handleImportPcb}
-          title="Gerber / PCB (ZIP, .gbr, .drl) İçe Aktar"
-          className={`lc-tool-btn rounded-md flex flex-col items-center justify-center border bg-surface border-border text-text hover:text-accent hover:border-accent disabled:opacity-40 ${
-            showLabels ? "px-1 py-0.5" : ""
-          }`}
-        >
-          <CircuitBoard className="w-4 h-4" />
-          {showLabels && <span className="text-[9px] leading-tight mt-0.5">PCB</span>}
+          {showLabels && <span className="text-[9px] leading-tight mt-0.5 whitespace-nowrap">İçe Al</span>}
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute right-0.5 bottom-0.5 w-0 h-0 border-l-[5px] border-l-transparent border-b-[5px] border-b-current opacity-65"
+          />
         </button>
 
         {divider}
 
         <button
           type="button"
-          onClick={deleteSelectedShape}
+          onClick={() => {
+            setOpenGroupId(null);
+            deleteSelectedShape();
+          }}
           disabled={selectedShapeIds.length === 0}
           title="Seçili nesneyi sil (Delete)"
           className={`lc-tool-btn rounded-md flex flex-col items-center justify-center border bg-surface border-border text-muted hover:text-danger hover:border-danger/60 disabled:opacity-35 ${
@@ -680,6 +814,83 @@ export function LeftToolbar({
           {showLabels && <span className="text-[9px] leading-tight mt-0.5">Sil</span>}
         </button>
       </div>
+
+      {/* Tek Satır Yüzen Alt Araç Menüsü (Flyout) */}
+      {(activeFlyoutGroup || openGroupId === "import") && (
+        <div
+          ref={flyoutRef}
+          style={{ top: flyoutPos.top, left: flyoutPos.left }}
+          className="fixed z-50 rounded-lg bg-panel border border-border shadow-2xl p-1 flex flex-row items-center gap-1"
+        >
+          {activeFlyoutGroup &&
+            activeFlyoutGroup.items.map((item) => {
+              const active = activeTool === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    setActiveTool(item.id);
+                    setOpenGroupId(null);
+                  }}
+                  title={`${item.label} (${item.shortcut})`}
+                  className={`h-9 px-2 rounded-md border flex flex-row items-center gap-1.5 text-[11px] whitespace-nowrap transition-colors ${
+                    active
+                      ? (item.activeClass ?? "bg-accent/20 border-accent text-accent font-medium")
+                      : "bg-surface border-border text-text hover:border-accent hover:text-accent"
+                  }`}
+                >
+                  {item.icon}
+                  <span>{item.shortLabel}</span>
+                  <span className="text-[9px] font-mono opacity-60">{item.shortcut}</span>
+                </button>
+              );
+            })}
+          {openGroupId === "import" && (
+            <>
+              <button
+                type="button"
+                disabled={busyImport}
+                onClick={() => {
+                  setOpenGroupId(null);
+                  void handleImportVector();
+                }}
+                title="SVG / DXF / LBRN2 / PDF / AI / PLT / G-code İçe Aktar"
+                className="h-9 px-2 rounded-md border bg-surface border-border text-text hover:border-accent hover:text-accent flex items-center gap-1.5 text-[11px] whitespace-nowrap disabled:opacity-40"
+              >
+                <FileUp className="w-4 h-4" />
+                <span>Vektör</span>
+              </button>
+              <button
+                type="button"
+                disabled={busyImport}
+                onClick={() => {
+                  setOpenGroupId(null);
+                  void handleImportImage();
+                }}
+                title="Görsel (PNG/JPG) İçe Aktar"
+                className="h-9 px-2 rounded-md border bg-surface border-border text-text hover:border-accent hover:text-accent flex items-center gap-1.5 text-[11px] whitespace-nowrap disabled:opacity-40"
+              >
+                <ImagePlus className="w-4 h-4" />
+                <span>Resim</span>
+              </button>
+              <button
+                type="button"
+                disabled={busyImport}
+                onClick={() => {
+                  setOpenGroupId(null);
+                  void handleImportPcb();
+                }}
+                title="Gerber / PCB (ZIP, .gbr, .drl) İçe Aktar"
+                className="h-9 px-2 rounded-md border bg-surface border-border text-text hover:border-accent hover:text-accent flex items-center gap-1.5 text-[11px] whitespace-nowrap disabled:opacity-40"
+              >
+                <CircuitBoard className="w-4 h-4" />
+                <span>PCB</span>
+              </button>
+            </>
+          )}
+        </div>
+      )}
     </aside>
   );
 }

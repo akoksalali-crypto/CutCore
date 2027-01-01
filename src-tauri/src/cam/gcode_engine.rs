@@ -767,6 +767,43 @@ pub struct VectorSubpath {
     pub custom_start: bool,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShapeFillStyle {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub transparency_pct: f64,
+    #[serde(default)]
+    pub color_hex: Option<String>,
+    #[serde(default)]
+    pub gradient_type: Option<String>,
+    #[serde(default)]
+    pub gradient_color1: Option<String>,
+    #[serde(default)]
+    pub gradient_color2: Option<String>,
+    #[serde(default)]
+    pub gradient_angle_deg: f64,
+    #[serde(default)]
+    pub pattern_id: Option<String>,
+    #[serde(default)]
+    pub pattern_data_url: Option<String>,
+    #[serde(default)]
+    pub pattern_scale_pct: Option<f64>,
+    #[serde(default)]
+    pub pattern_angle_deg: f64,
+    #[serde(default)]
+    pub pattern_offset_x_mm: f64,
+    #[serde(default)]
+    pub pattern_offset_y_mm: f64,
+    #[serde(default)]
+    pub pattern_preserve_aspect: Option<bool>,
+    #[serde(default)]
+    pub pattern_mirror_x: bool,
+    #[serde(default)]
+    pub pattern_mirror_y: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum CanvasShape {
@@ -792,6 +829,8 @@ pub enum CanvasShape {
         /// Bağımsız 4 köşe yarıçapı (ekran görünümü sırası: `[top_left, top_right, bottom_right, bottom_left]`).
         #[serde(default)]
         corner_radii: Option<[f64; 4]>,
+        #[serde(default)]
+        fill_style: Option<ShapeFillStyle>,
     },
     #[serde(rename_all = "camelCase")]
     Circle {
@@ -810,6 +849,8 @@ pub enum CanvasShape {
         width: f64,
         height: f64,
         rotation: f64,
+        #[serde(default)]
+        fill_style: Option<ShapeFillStyle>,
     },
     #[serde(rename_all = "camelCase")]
     Line {
@@ -848,6 +889,8 @@ pub enum CanvasShape {
         orig_width: f64,
         orig_height: f64,
         paths: Vec<VectorSubpath>,
+        #[serde(default)]
+        fill_style: Option<ShapeFillStyle>,
     },
     #[serde(rename_all = "camelCase")]
     Image {
@@ -4682,6 +4725,7 @@ mod tests {
             rotation: 90.0,
             corner_radius: 0.0,
             corner_radii: None,
+            fill_style: None,
         };
         let (pts, closed) = shape_to_polyline(&rect);
         assert!(closed);
@@ -4734,6 +4778,7 @@ mod tests {
             width: 20.0,
             height: 20.0,
             rotation: 0.0,
+            fill_style: None,
         };
         let (pts, closed) = shape_to_polyline(&circle);
         assert!(closed);
@@ -4759,6 +4804,7 @@ mod tests {
             rotation: 0.0,
             corner_radius: 0.0,
             corner_radii: None,
+            fill_style: None,
         }];
         let machine = MachineConfig::default();
         let (lines, bounds) =
@@ -4799,6 +4845,7 @@ mod tests {
                     ..Default::default()
                 },
             ],
+            fill_style: None,
         };
         let job = generate_gcode(&[vec_shape], &sample_layers(), &MachineConfig::default())
             .expect("vector gcode");
@@ -4895,6 +4942,7 @@ mod tests {
             rotation: 0.0,
             corner_radius: r,
             corner_radii: None,
+            fill_style: None,
         };
         let job = generate_gcode(&[rect], &sample_layers(), &MachineConfig::default())
             .expect("rounded rect");
@@ -4945,6 +4993,7 @@ mod tests {
             rotation: 0.0,
             corner_radius: 0.0,
             corner_radii: None,
+            fill_style: None,
         };
         let job = generate_gcode(&[rect], &[layer], &MachineConfig::default()).expect("tabs");
         // Köprü (tab) için hareket ortasında S0 komutları olmalı
@@ -5057,6 +5106,7 @@ mod tests {
             rotation: 0.0,
             corner_radius: 0.0,
             corner_radii: None,
+            fill_style: None,
         };
         // Merkez (20,15) → user_origin (100,50) => offset (+80,+35) => x:90..110, y:45..55
         let m_uo = MachineConfig {
@@ -5103,6 +5153,7 @@ mod tests {
             rotation: 0.0,
             corner_radius: 0.0,
             corner_radii: None,
+            fill_style: None,
         };
         let m_stay = MachineConfig {
             finish_mode: "stay".into(),
@@ -5149,7 +5200,8 @@ mod tests {
             height: 30.0,
             rotation: 0.0,
             corner_radius: 0.0,
-            corner_radii: Some([10.0, 0.0, 5.0, 0.0]), // tl=10, tr=0, br=5, bl=0
+            corner_radii: Some([10.0, 0.0, 5.0, 0.0]), // tl=10, tr=0, br=5, bl=0,
+            fill_style: None,
         };
         let (pts, closed) = shape_to_polyline(&rect);
         assert!(closed);
@@ -5185,6 +5237,7 @@ mod tests {
                 closed: true,
                 custom_start: true,
             }],
+            fill_style: None,
         };
         let layer = LayerConfig {
             cut_direction: "cw".into(), // custom_start olduğu için ters çevrilmemeli
@@ -5213,6 +5266,7 @@ mod tests {
             rotation: 0.0,
             corner_radius: 0.0,
             corner_radii: None,
+            fill_style: None,
         };
         let layer = LayerConfig {
             passes: 3,
@@ -5247,6 +5301,7 @@ mod tests {
             rotation: 0.0,
             corner_radius: 0.0,
             corner_radii: None,
+            fill_style: None,
         };
         let inner = CanvasShape::Rect {
             id: "inner".into(),
@@ -5262,6 +5317,7 @@ mod tests {
             rotation: 0.0,
             corner_radius: 0.0,
             corner_radii: None,
+            fill_style: None,
         };
         let machine = MachineConfig {
             optimization: OptimizationConfig {
@@ -5295,6 +5351,7 @@ mod tests {
             rotation: 0.0,
             corner_radius: 0.0,
             corner_radii: None,
+            fill_style: None,
         };
         let right = CanvasShape::Rect {
             id: "b2".into(),
@@ -5310,6 +5367,7 @@ mod tests {
             rotation: 0.0,
             corner_radius: 0.0,
             corner_radii: None,
+            fill_style: None,
         };
         let m_normal = MachineConfig::default();
         let m_dedup = MachineConfig {
@@ -5378,6 +5436,7 @@ mod tests {
                 closed: true,
                 ..Default::default()
             }],
+            fill_style: None,
         };
         let tool_rect = CanvasShape::Rect {
             id: "tool-guide".into(),
@@ -5393,6 +5452,7 @@ mod tests {
             rotation: 0.0,
             corner_radius: 0.0,
             corner_radii: None,
+            fill_style: None,
         };
         let layers = vec![cut_layer, tool_layer];
         let machine = MachineConfig {
@@ -5436,6 +5496,7 @@ mod tests {
             rotation: 0.0,
             corner_radius: 0.0,
             corner_radii: None,
+            fill_style: None,
         };
         let fill_layer = LayerConfig {
             mode: "fill".into(),
@@ -5487,6 +5548,7 @@ mod tests {
             rotation: 0.0,
             corner_radius: 0.0,
             corner_radii: None,
+            fill_style: None,
         };
         let b = CanvasShape::Rect {
             id: "b".into(),
@@ -5502,6 +5564,7 @@ mod tests {
             rotation: 0.0,
             corner_radius: 0.0,
             corner_radii: None,
+            fill_style: None,
         };
         let layer = LayerConfig {
             mode: "fill".into(),
@@ -5552,6 +5615,7 @@ mod tests {
             rotation: 0.0,
             corner_radius: 0.0,
             corner_radii: None,
+            fill_style: None,
         };
         let line_layer = LayerConfig {
             mode: "line".into(),
@@ -5594,6 +5658,7 @@ mod tests {
             width: 50.0,
             height: 50.0,
             rotation: 0.0,
+            fill_style: None,
         };
         let layer = LayerConfig {
             mode: "line".into(),
@@ -5631,6 +5696,7 @@ mod tests {
             rotation: 0.0,
             corner_radius: 0.0,
             corner_radii: None,
+            fill_style: None,
         };
         let layer = LayerConfig {
             mode: "line".into(),
@@ -5667,6 +5733,7 @@ mod tests {
             rotation: 0.0,
             corner_radius: 0.0,
             corner_radii: None,
+            fill_style: None,
         };
         let m = MachineConfig {
             auto_z_focus_enabled: true,
@@ -5698,6 +5765,7 @@ mod tests {
             rotation: 0.0,
             corner_radius: 0.0,
             corner_radii: None,
+            fill_style: None,
         };
         let mut m = MachineConfig {
             machine_mode: "vinyl_plotter".into(),
@@ -5818,6 +5886,7 @@ mod tests {
             rotation: 0.0,
             corner_radius: 0.0,
             corner_radii: None,
+            fill_style: None,
         };
         let m = MachineConfig {
             machine_mode: "cnc".into(),
@@ -5861,6 +5930,7 @@ mod tests {
             rotation: 0.0,
             corner_radius: 0.0,
             corner_radii: None,
+            fill_style: None,
         };
         let layer = LayerConfig {
             id: "l_mot".into(),
@@ -5918,6 +5988,7 @@ mod tests {
             rotation: 0.0,
             corner_radius: 0.0,
             corner_radii: None,
+            fill_style: None,
         };
         let r2 = CanvasShape::Rect {
             id: "r2".into(),
@@ -5933,6 +6004,7 @@ mod tests {
             rotation: 0.0,
             corner_radius: 0.0,
             corner_radii: None,
+            fill_style: None,
         };
         let layer = LayerConfig {
             id: "l_fill".into(),
@@ -5981,6 +6053,7 @@ mod tests {
             rotation: 0.0,
             corner_radius: 0.0,
             corner_radii: None,
+            fill_style: None,
         };
         let layer = LayerConfig {
             id: "l_low".into(),
@@ -6018,6 +6091,7 @@ mod tests {
             rotation: 0.0,
             corner_radius: 0.0,
             corner_radii: None,
+            fill_style: None,
         };
         let layer = LayerConfig {
             id: "l_ptr".into(),
@@ -6079,6 +6153,7 @@ mod tests {
             rotation: 0.0,
             corner_radius: 0.0,
             corner_radii: None,
+            fill_style: None,
         };
         let r2 = CanvasShape::Rect {
             id: "fw2".into(),
@@ -6094,6 +6169,7 @@ mod tests {
             rotation: 0.0,
             corner_radius: 0.0,
             corner_radii: None,
+            fill_style: None,
         };
         let layer = LayerConfig {
             id: "l_fw".into(),
@@ -6167,6 +6243,7 @@ mod tests {
             rotation: 0.0,
             corner_radius: 0.0,
             corner_radii: None,
+            fill_style: None,
         };
         let layer = LayerConfig {
             id: "l_m7".into(),
@@ -6202,6 +6279,7 @@ mod tests {
             rotation: 0.0,
             corner_radius: 0.0,
             corner_radii: None,
+            fill_style: None,
         };
         let layer = LayerConfig {
             id: "l_rz".into(),
@@ -6246,6 +6324,7 @@ mod tests {
             rotation: 0.0,
             corner_radius: 0.0,
             corner_radii: None,
+            fill_style: None,
         };
         let layer = LayerConfig {
             id: "l_tab_fp".into(),
@@ -6279,6 +6358,7 @@ mod tests {
             rotation: 0.0,
             corner_radius: 0.0,
             corner_radii: None,
+            fill_style: None,
         };
         let layer = LayerConfig {
             id: "l_cancel".into(),
@@ -6310,6 +6390,7 @@ mod tests {
             rotation: 0.0,
             corner_radius: 0.0,
             corner_radii: None,
+            fill_style: None,
         };
         let layer = LayerConfig {
             id: "l_live".into(),

@@ -39,6 +39,7 @@ import { buildVectorShapeFromPolylines, getSelectionBounds, remapShapeBounds, sh
 import { assignDesignsToLabelCells, computeFitScaleForCell, computeLabelGridLayout, findNearestLabelCell, type LabelFillOrder } from "../utils/labelGrid";
 import { LabelGridPanel } from "./LabelGridPanel";
 import { resolveMaterialBoundsMm } from "../utils/workspaceMaterial";
+import { getPatternPreviewDataUrl, resolveFillOpacity } from "../utils/shapeFillPatterns";
 import {
   STICKER_CUT_MODE_LABELS,
   generateStickerContoursForImages,
@@ -234,6 +235,8 @@ export function CutCoreStudioViews() {
     workWidthMm,
     workHeightMm,
     workspaceMaterial,
+    registrationMarks,
+    setRegistrationMarks,
     updateLayer,
     reorderLayer,
     addShapes,
@@ -294,18 +297,25 @@ export function CutCoreStudioViews() {
   const tileZoomRef = useRef(1);
   tileZoomRef.current = tileZoom;
 
-  // Print & Cut baskı ayarları
+  // Print & Cut baskı ayarları (tasarım tuvali ile tek kaynaktan senkron)
   const [pageW, setPageW] = useState(210);
   const [pageH, setPageH] = useState(297);
-  const [bleedMm, setBleedMm] = useState(0.5);
-  const [markInsetMm, setMarkInsetMm] = useState(12);
-  const [markBottomInsetMm, setMarkBottomInsetMm] = useState(12);
-  const [markLengthMm, setMarkLengthMm] = useState(15);
-  const [markThicknessMm, setMarkThicknessMm] = useState(0.6);
+  const bleedMm = registrationMarks.bleedMm;
+  const setBleedMm = (v: number) => setRegistrationMarks({ bleedMm: v });
+  const markInsetMm = registrationMarks.insetMm;
+  const setMarkInsetMm = (v: number) => setRegistrationMarks({ insetMm: v });
+  const markBottomInsetMm = registrationMarks.bottomInsetMm;
+  const setMarkBottomInsetMm = (v: number) => setRegistrationMarks({ bottomInsetMm: v });
+  const markLengthMm = registrationMarks.lengthMm;
+  const setMarkLengthMm = (v: number) => setRegistrationMarks({ lengthMm: v });
+  const markThicknessMm = registrationMarks.thicknessMm;
+  const setMarkThicknessMm = (v: number) => setRegistrationMarks({ thicknessMm: v });
   const [compactMarks, setCompactMarks] = useState(false);
-  const [markStyle, setMarkStyle] = useState<"silhouette_3" | "four_corner">("four_corner");
+  const markStyle = registrationMarks.style;
+  const setMarkStyle = (v: "silhouette_3" | "four_corner") => setRegistrationMarks({ style: v });
   const [hideCutLinesOnPrint, setHideCutLinesOnPrint] = useState(true);
-  const [pixelBleedEnabled, setPixelBleedEnabled] = useState(false);
+  const pixelBleedEnabled = registrationMarks.bleedEnabled;
+  const setPixelBleedEnabled = (v: boolean) => setRegistrationMarks({ bleedEnabled: v });
   const [autoOpenExportedPdf, setAutoOpenExportedPdf] = useState<boolean>(() => {
     try {
       const raw = localStorage.getItem("cutcore-printcut-auto-open-pdf");
@@ -4027,6 +4037,35 @@ export function CutCoreStudioViews() {
                                 const dx = isMoving && liveDragDelta ? liveDragDelta.dx : 0;
                                 const dy = isMoving && liveDragDelta ? liveDragDelta.dy : 0;
                                 const hasImgs = printPreview.placedImages.length > 0;
+                                const srcShape = shapes.find((sh) => sh.id === ps.shapeId);
+                                const fillStyle =
+                                  srcShape && srcShape.type !== "line" && srcShape.type !== "image"
+                                    ? srcShape.fillStyle
+                                    : undefined;
+                                const hasVisualFill = Boolean(fillStyle && fillStyle.kind !== "none");
+                                const closedPathD = ps.paths
+                                  .filter((sp) => sp.closed && sp.points.length >= 3)
+                                  .map(
+                                    (sp) =>
+                                      sp.points
+                                        .map(([x, y], pi) => `${pi === 0 ? "M" : "L"}${x.toFixed(2)},${y.toFixed(2)}`)
+                                        .join(" ") + " Z",
+                                  )
+                                  .join(" ");
+                                const patUrl =
+                                  fillStyle?.kind === "pattern"
+                                    ? fillStyle.patternDataUrl || getPatternPreviewDataUrl(fillStyle.patternId || "chevron_blue")
+                                    : "";
+                                const fillOp = resolveFillOpacity(fillStyle);
+                                const [bx, by, bw, bh] = ps.boundsMm;
+                                const patTileMm =
+                                  28 *
+                                  (Math.max(10, Math.min(800, fillStyle?.patternScalePct ?? 100)) / 100) *
+                                  printPreview.fitScale;
+                                const patCx = bx + bw * 0.5 + (fillStyle?.patternOffsetXMm ?? 0) * printPreview.fitScale;
+                                const patCy = by + bh * 0.5 - (fillStyle?.patternOffsetYMm ?? 0) * printPreview.fitScale;
+                                const patTransform = `translate(${patCx.toFixed(2)} ${patCy.toFixed(2)}) rotate(${(fillStyle?.patternAngleDeg ?? 0).toFixed(2)}) translate(${(-patTileMm * 0.5).toFixed(2)} ${(-patTileMm * 0.5).toFixed(2)})`;
+                                const gradRad = ((fillStyle?.gradientAngleDeg ?? 45) * Math.PI) / 180;
                                 return (
                                   <g
                                     key={ps.shapeId}
@@ -4034,6 +4073,46 @@ export function CutCoreStudioViews() {
                                     className="cursor-move"
                                     onMouseDown={(e) => startPrintItemDrag(e, ps.shapeId, ps.groupId)}
                                   >
+                              {hasVisualFill && fillStyle?.kind === "gradient" && (
+                                <defs>
+                                  {fillStyle.gradientType === "radial" ? (
+                                    <radialGradient id={`pc-grad-${ps.shapeId}`} cx="50%" cy="50%" r="65%">
+                                      <stop offset="0%" stopColor={fillStyle.gradientColor1 || "#7C3AED"} stopOpacity={fillOp} />
+                                      <stop offset="100%" stopColor={fillStyle.gradientColor2 || "#10B981"} stopOpacity={fillOp} />
+                                    </radialGradient>
+                                  ) : (
+                                    <linearGradient
+                                      id={`pc-grad-${ps.shapeId}`}
+                                      x1={`${50 - Math.cos(gradRad) * 50}%`}
+                                      y1={`${50 - Math.sin(gradRad) * 50}%`}
+                                      x2={`${50 + Math.cos(gradRad) * 50}%`}
+                                      y2={`${50 + Math.sin(gradRad) * 50}%`}
+                                    >
+                                      <stop offset="0%" stopColor={fillStyle.gradientColor1 || "#7C3AED"} stopOpacity={fillOp} />
+                                      <stop offset="100%" stopColor={fillStyle.gradientColor2 || "#10B981"} stopOpacity={fillOp} />
+                                    </linearGradient>
+                                  )}
+                                </defs>
+                              )}
+                              {hasVisualFill && fillStyle?.kind === "pattern" && patUrl && (
+                                <defs>
+                                  <pattern
+                                    id={`pc-pat-${ps.shapeId}`}
+                                    patternUnits="userSpaceOnUse"
+                                    width={patTileMm}
+                                    height={patTileMm}
+                                    patternTransform={patTransform}
+                                  >
+                                    <image
+                                      href={patUrl}
+                                      width={patTileMm}
+                                      height={patTileMm}
+                                      preserveAspectRatio="none"
+                                      opacity={fillOp}
+                                    />
+                                  </pattern>
+                                </defs>
+                              )}
                               {ps.bleedPaths.map((bp, bi) => (
                                 <path
                                   key={`bl-${bi}`}
@@ -4043,16 +4122,33 @@ export function CutCoreStudioViews() {
                                   stroke="none"
                                 />
                               ))}
+                              {hasVisualFill && closedPathD && (
+                                <path
+                                  d={closedPathD}
+                                  fill={
+                                    fillStyle!.kind === "solid"
+                                      ? fillStyle!.colorHex || "#7C3AED"
+                                      : fillStyle!.kind === "gradient"
+                                        ? `url(#pc-grad-${ps.shapeId})`
+                                        : patUrl
+                                          ? `url(#pc-pat-${ps.shapeId})`
+                                          : "none"
+                                  }
+                                  fillOpacity={fillStyle!.kind === "solid" ? fillOp : 1}
+                                  fillRule="evenodd"
+                                  stroke="none"
+                                />
+                              )}
                               {ps.paths.map((sp, i) => (
                                 <path
                                   key={`pt-${i}`}
                                   d={sp.points.map(([x, y], pi) => `${pi === 0 ? "M" : "L"}${x.toFixed(2)},${y.toFixed(2)}`).join(" ") + (sp.closed ? " Z" : "")}
-                                  fill={sp.closed && !hasImgs ? ps.color : "none"}
-                                  fillOpacity={sp.closed && !hasImgs ? 0.92 : undefined}
-                                  stroke={hasImgs ? ps.color : sp.closed ? "#111827" : ps.color}
-                                  strokeOpacity={hasImgs && hideCutLinesOnPrint ? 0.55 : 1}
+                                  fill={sp.closed && !hasImgs && !hasVisualFill ? ps.color : "none"}
+                                  fillOpacity={sp.closed && !hasImgs && !hasVisualFill ? 0.92 : undefined}
+                                  stroke={hasImgs || hasVisualFill ? ps.color : sp.closed ? "#111827" : ps.color}
+                                  strokeOpacity={(hasImgs || hasVisualFill) && hideCutLinesOnPrint ? 0.55 : 1}
                                   strokeWidth={hasImgs ? 1.15 : sp.closed ? 0.35 : 0.9}
-                                  strokeDasharray={hasImgs && hideCutLinesOnPrint ? "4 2" : undefined}
+                                  strokeDasharray={(hasImgs || hasVisualFill) && hideCutLinesOnPrint ? "4 2" : undefined}
                                   vectorEffect="non-scaling-stroke"
                                 />
                               ))}

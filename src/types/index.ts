@@ -570,6 +570,7 @@ export interface GeneratedPatternPayload {
 
 export type ToolMode =
   | "select"
+  | "text"
   | "rect"
   | "circle"
   | "line"
@@ -923,6 +924,28 @@ export interface ProcessedImageResult {
   naturalHeight: number;
 }
 
+export type ShapeFillKind = "none" | "solid" | "gradient" | "pattern";
+
+export interface ShapeFillStyle {
+  kind: ShapeFillKind;
+  /** 0 = tam opak, 100 = tamamen şeffaf */
+  transparencyPct?: number;
+  colorHex?: string;
+  gradientType?: "linear" | "radial";
+  gradientColor1?: string;
+  gradientColor2?: string;
+  gradientAngleDeg?: number;
+  patternId?: string;
+  patternDataUrl?: string;
+  patternScalePct?: number;
+  patternAngleDeg?: number;
+  patternOffsetXMm?: number;
+  patternOffsetYMm?: number;
+  patternPreserveAspect?: boolean;
+  patternMirrorX?: boolean;
+  patternMirrorY?: boolean;
+}
+
 export interface RectShape {
   id: string;
   type: "rect";
@@ -935,6 +958,7 @@ export interface RectShape {
   cornerRadius?: number;
   /** Bağımsız 4 köşe yarıçapı (ekran görünümü: `[sol-üst, sağ-üst, sağ-alt, sol-alt]`). */
   cornerRadii?: [number, number, number, number];
+  fillStyle?: ShapeFillStyle;
   groupId?: string;
   cutPriority?: number;
   powerScale?: number;
@@ -951,6 +975,7 @@ export interface CircleShape {
   width: number;
   height: number;
   rotation: number;
+  fillStyle?: ShapeFillStyle;
   groupId?: string;
   cutPriority?: number;
   powerScale?: number;
@@ -986,6 +1011,14 @@ export interface TextMeta {
   serialStart?: number;
   serialPad?: number;
   curvePath?: VectorSubpath | null;
+  attachedPathShapeId?: string | null;
+  pathStartOffsetMm?: number;
+  pathNormalOffsetMm?: number;
+  pathFlipSide?: boolean;
+  pathReverse?: boolean;
+  flatPaths?: VectorSubpath[];
+  flatWidthMm?: number;
+  flatHeightMm?: number;
 }
 
 export interface VectorShape {
@@ -1001,6 +1034,7 @@ export interface VectorShape {
   origHeight: number;
   paths: VectorSubpath[];
   textMeta?: TextMeta;
+  fillStyle?: ShapeFillStyle;
   groupId?: string;
   cutPriority?: number;
   powerScale?: number;

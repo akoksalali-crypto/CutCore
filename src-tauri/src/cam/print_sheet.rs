@@ -8,11 +8,14 @@ use flate2::Compression;
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 use serde::{Deserialize, Serialize};
-use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
+use tiny_skia::{
+    Color, FillRule, FilterQuality, GradientStop, IntSize, LinearGradient, Paint, PathBuilder,
+    Pattern, Pixmap, Point, RadialGradient, Rect, SpreadMode, Stroke, Transform,
+};
 
 use super::gcode_engine::{
     shape_layer_id, shape_to_polylines_with_flags, CanvasShape, ImageCropRect, LayerConfig,
-    VectorSubpath,
+    ShapeFillStyle, VectorSubpath,
 };
 use super::vector_ops::offset_vector_paths;
 use crate::image_proc::sticker::load_rgba_image;
@@ -166,6 +169,14 @@ pub struct PrinterCalibrationSheet {
     pub cut_shapes: Vec<CanvasShape>,
 }
 
+struct ArtShapeItem {
+    id: String,
+    color: String,
+    subpaths: Vec<(Vec<[f64; 2]>, bool)>,
+    bounds_mm: [f64; 4],
+    fill_style: Option<ShapeFillStyle>,
+}
+
 struct PreparedSheet {
     page_w: f64,
     page_h: f64,
@@ -173,13 +184,79 @@ struct PreparedSheet {
     safe_area_mm: [f64; 4],
     fit_scale: f64,
     bleed_items: Vec<(String, Vec<[f64; 2]>)>,
-    art_items: Vec<(String, Vec<[f64; 2]>, bool)>,
+    art_items: Vec<ArtShapeItem>,
     marks: Vec<[f64; 4]>,
     forbidden_zones_mm: Vec<[f64; 4]>,
     zone_warnings: Vec<String>,
     regmark_box_mm: [f64; 4],
     placed_shapes: Vec<PlacedPrintShape>,
     placed_images: Vec<PlacedPrintImage>,
+}
+
+fn shape_fill_style(shape: &CanvasShape) -> Option<ShapeFillStyle> {
+    match shape {
+        CanvasShape::Rect { fill_style, .. }
+        | CanvasShape::Circle { fill_style, .. }
+        | CanvasShape::Vector { fill_style, .. } => fill_style.clone(),
+        _ => None,
+    }
+}
+
+fn has_active_fill(fill: &Option<ShapeFillStyle>) -> bool {
+    matches!(fill, Some(fs) if !fs.kind.is_empty() && fs.kind != "none")
+}
+
+fn resolve_fill_opacity(fill: &ShapeFillStyle) -> f32 {
+    let tr = if fill.transparency_pct.is_finite() {
+        fill.transparency_pct
+    } else {
+        0.0
+    };
+    (1.0 - tr / 100.0).clamp(0.0, 1.0) as f32
+}
+
+fn parse_hex_color_with_alpha(hex: &str, opacity: f32) -> Color {
+    let base = parse_hex_color(hex);
+    let a = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+    Color::from_rgba8(
+        (base.red() * 255.0).round() as u8,
+        (base.green() * 255.0).round() as u8,
+        (base.blue() * 255.0).round() as u8,
+        a,
+    )
+}
+
+fn rgba_to_premul_pixmap(img: &RgbaImage, mirror_x: bool, mirror_y: bool) -> Option<Pixmap> {
+    let sw = img.width();
+    let sh = img.height();
+    if sw == 0 || sh == 0 {
+        return None;
+    }
+    let tw = if mirror_x { sw * 2 } else { sw };
+    let th = if mirror_y { sh * 2 } else { sh };
+    let size = IntSize::from_wh(tw, th)?;
+    let mut buf = vec![0u8; (tw * th * 4) as usize];
+    for y in 0..th {
+        let sy = if y < sh { y } else { sh - 1 - (y - sh) };
+        for x in 0..tw {
+            let sx = if x < sw { x } else { sw - 1 - (x - sw) };
+            let p = img.get_pixel(sx, sy);
+            let a = p[3] as f32 / 255.0;
+            let idx = ((y * tw + x) * 4) as usize;
+            buf[idx] = (p[0] as f32 * a).round() as u8;
+            buf[idx + 1] = (p[1] as f32 * a).round() as u8;
+            buf[idx + 2] = (p[2] as f32 * a).round() as u8;
+            buf[idx + 3] = p[3];
+        }
+    }
+    Pixmap::from_vec(buf, size)
+}
+
+fn decode_pattern_pixmap(data_url: &str, mirror_x: bool, mirror_y: bool) -> Option<Pixmap> {
+    let b64 = data_url.split_once(',').map(|(_, d)| d).unwrap_or(data_url);
+    let bytes = BASE64_STD.decode(b64.trim()).ok()?;
+    let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    rgba_to_premul_pixmap(&img, mirror_x, mirror_y)
 }
 
 fn escape_xml(raw: &str) -> String {
@@ -421,6 +498,7 @@ fn prepare_sheet(req: &PrintSheetRequest, build_data_urls: bool) -> Result<Prepa
         layer_id: String,
         group_id: Option<String>,
         color: String,
+        fill_style: Option<ShapeFillStyle>,
         polys: Vec<(Vec<[f64; 2]>, bool)>,
     }
     struct RawImageItem {
@@ -511,6 +589,7 @@ fn prepare_sheet(req: &PrintSheetRequest, build_data_urls: bool) -> Result<Prepa
                 layer_id: lid.to_string(),
                 group_id: shape_group_id(shape),
                 color,
+                fill_style: shape_fill_style(shape),
                 polys,
             });
         }
@@ -612,7 +691,7 @@ fn prepare_sheet(req: &PrintSheetRequest, build_data_urls: bool) -> Result<Prepa
         });
     }
 
-    let mut art_items: Vec<(String, Vec<[f64; 2]>, bool)> = Vec::new();
+    let mut art_items: Vec<ArtShapeItem> = Vec::new();
     let mut bleed_items: Vec<(String, Vec<[f64; 2]>)> = Vec::new();
     let mut placed_shapes: Vec<PlacedPrintShape> = Vec::with_capacity(raw_groups.len());
 
@@ -669,6 +748,7 @@ fn prepare_sheet(req: &PrintSheetRequest, build_data_urls: bool) -> Result<Prepa
         let emit_vec_bleed = bleed > 0.05 && placed_images.is_empty();
         let mut shape_paths = Vec::with_capacity(page_polys.len());
         let mut shape_bleeds = Vec::new();
+        let mut item_subpaths = Vec::with_capacity(page_polys.len());
         for (pts, closed) in page_polys {
             if emit_vec_bleed && closed && pts.len() >= 3 {
                 let sp = VectorSubpath {
@@ -685,7 +765,7 @@ fn prepare_sheet(req: &PrintSheetRequest, build_data_urls: bool) -> Result<Prepa
                     }
                 }
             }
-            art_items.push((group.color.clone(), pts.clone(), closed));
+            item_subpaths.push((pts.clone(), closed));
             shape_paths.push(VectorSubpath {
                 points: pts,
                 closed,
@@ -693,12 +773,27 @@ fn prepare_sheet(req: &PrintSheetRequest, build_data_urls: bool) -> Result<Prepa
             });
         }
 
+        let bounds_mm = [
+            s_min_x,
+            s_min_y,
+            (s_max_x - s_min_x).max(0.1),
+            (s_max_y - s_min_y).max(0.1),
+        ];
+
+        art_items.push(ArtShapeItem {
+            id: group.id.clone(),
+            color: group.color.clone(),
+            subpaths: item_subpaths,
+            bounds_mm,
+            fill_style: group.fill_style,
+        });
+
         placed_shapes.push(PlacedPrintShape {
             shape_id: group.id,
             layer_id: group.layer_id,
             group_id: group.group_id,
             color: group.color,
-            bounds_mm: [s_min_x, s_min_y, (s_max_x - s_min_x).max(0.1), (s_max_y - s_min_y).max(0.1)],
+            bounds_mm,
             paths: shape_paths,
             bleed_paths: shape_bleeds,
         });
@@ -825,24 +920,102 @@ pub fn generate_print_cut_sheet(req: &PrintSheetRequest) -> Result<PrintSheetOut
         svg.push_str("  </g>\n");
     }
 
+    let any_visual_fill = sheet.art_items.iter().any(|it| has_active_fill(&it.fill_style));
+    if any_visual_fill {
+        svg.push_str("  <defs>\n");
+        for item in &sheet.art_items {
+            if let Some(fs) = &item.fill_style {
+                let sid = escape_xml(&item.id);
+                let op = resolve_fill_opacity(fs);
+                if fs.kind == "gradient" {
+                    let c1 = escape_xml(fs.gradient_color1.as_deref().unwrap_or("#7C3AED"));
+                    let c2 = escape_xml(fs.gradient_color2.as_deref().unwrap_or("#10B981"));
+                    if fs.gradient_type.as_deref() == Some("radial") {
+                        svg.push_str(&format!(
+                            "    <radialGradient id=\"grad-{sid}\" cx=\"50%\" cy=\"50%\" r=\"65%\"><stop offset=\"0%\" stop-color=\"{c1}\" stop-opacity=\"{op:.3}\"/><stop offset=\"100%\" stop-color=\"{c2}\" stop-opacity=\"{op:.3}\"/></radialGradient>\n"
+                        ));
+                    } else {
+                        let rad = fs.gradient_angle_deg.to_radians();
+                        let x1 = 50.0 - rad.cos() * 50.0;
+                        let y1 = 50.0 - rad.sin() * 50.0;
+                        let x2 = 50.0 + rad.cos() * 50.0;
+                        let y2 = 50.0 + rad.sin() * 50.0;
+                        svg.push_str(&format!(
+                            "    <linearGradient id=\"grad-{sid}\" x1=\"{x1:.1}%\" y1=\"{y1:.1}%\" x2=\"{x2:.1}%\" y2=\"{y2:.1}%\"><stop offset=\"0%\" stop-color=\"{c1}\" stop-opacity=\"{op:.3}\"/><stop offset=\"100%\" stop-color=\"{c2}\" stop-opacity=\"{op:.3}\"/></linearGradient>\n"
+                        ));
+                    }
+                } else if fs.kind == "pattern" {
+                    if let Some(url) = fs.pattern_data_url.as_deref() {
+                        let tile_mm = 28.0 * (fs.pattern_scale_pct.unwrap_or(100.0).clamp(10.0, 800.0) / 100.0) * sheet.fit_scale;
+                        let cx = item.bounds_mm[0] + item.bounds_mm[2] * 0.5 + fs.pattern_offset_x_mm * sheet.fit_scale;
+                        let cy = item.bounds_mm[1] + item.bounds_mm[3] * 0.5 - fs.pattern_offset_y_mm * sheet.fit_scale;
+                        let pat_tf = format!(
+                            "translate({cx:.2} {cy:.2}) rotate({:.2}) translate({:.2} {:.2})",
+                            fs.pattern_angle_deg,
+                            -tile_mm * 0.5,
+                            -tile_mm * 0.5
+                        );
+                        svg.push_str(&format!(
+                            "    <pattern id=\"pat-{sid}\" patternUnits=\"userSpaceOnUse\" width=\"{tile_mm:.2}\" height=\"{tile_mm:.2}\" patternTransform=\"{pat_tf}\"><image href=\"{}\" width=\"{tile_mm:.2}\" height=\"{tile_mm:.2}\" preserveAspectRatio=\"none\" opacity=\"{op:.3}\"/></pattern>\n",
+                            escape_xml(url)
+                        ));
+                    }
+                }
+            }
+        }
+        svg.push_str("  </defs>\n");
+    }
+
     let show_cut_lines = !req.hide_cut_lines_on_print || sheet.placed_images.is_empty();
-    if show_cut_lines && !sheet.art_items.is_empty() {
+    if !sheet.art_items.is_empty() && (show_cut_lines || any_visual_fill) {
         svg.push_str("  <g id=\"artwork\">\n");
-        for (color, pts, closed) in &sheet.art_items {
-            let esc = escape_xml(color);
-            if *closed {
-                svg.push_str(&format!("    <path fill=\"{esc}\" stroke=\"#111827\" stroke-width=\"0.12\" d=\""));
-            } else {
-                svg.push_str(&format!("    <path fill=\"none\" stroke=\"{esc}\" stroke-width=\"0.3\" d=\""));
+        for item in &sheet.art_items {
+            let esc = escape_xml(&item.color);
+            let mut closed_d = String::new();
+            let mut open_d = String::new();
+            for (pts, closed) in &item.subpaths {
+                let target = if *closed { &mut closed_d } else { &mut open_d };
+                for (i, &[x, y]) in pts.iter().enumerate() {
+                    let cmd = if i == 0 { 'M' } else { 'L' };
+                    target.push_str(&format!("{cmd}{x:.3},{y:.3} "));
+                }
+                if *closed {
+                    target.push_str("Z ");
+                }
             }
-            for (i, &[x, y]) in pts.iter().enumerate() {
-                let cmd = if i == 0 { 'M' } else { 'L' };
-                svg.push_str(&format!("{cmd}{x:.3},{y:.3} "));
+            if !closed_d.is_empty() {
+                if has_active_fill(&item.fill_style) {
+                    let fs = item.fill_style.as_ref().unwrap();
+                    let sid = escape_xml(&item.id);
+                    let fill_attr = match fs.kind.as_str() {
+                        "solid" => format!(
+                            "fill=\"{}\" fill-opacity=\"{:.3}\"",
+                            escape_xml(fs.color_hex.as_deref().unwrap_or("#7C3AED")),
+                            resolve_fill_opacity(fs)
+                        ),
+                        "gradient" => format!("fill=\"url(#grad-{sid})\""),
+                        "pattern" if fs.pattern_data_url.is_some() => format!("fill=\"url(#pat-{sid})\""),
+                        _ => "fill=\"none\"".to_string(),
+                    };
+                    let stroke_attr = if show_cut_lines {
+                        "stroke=\"#111827\" stroke-width=\"0.12\""
+                    } else {
+                        "stroke=\"none\""
+                    };
+                    svg.push_str(&format!(
+                        "    <path {fill_attr} fill-rule=\"evenodd\" {stroke_attr} d=\"{closed_d}\"/>\n"
+                    ));
+                } else if show_cut_lines {
+                    svg.push_str(&format!(
+                        "    <path fill=\"{esc}\" fill-rule=\"evenodd\" stroke=\"#111827\" stroke-width=\"0.12\" d=\"{closed_d}\"/>\n"
+                    ));
+                }
             }
-            if *closed {
-                svg.push('Z');
+            if show_cut_lines && !open_d.is_empty() {
+                svg.push_str(&format!(
+                    "    <path fill=\"none\" stroke=\"{esc}\" stroke-width=\"0.3\" d=\"{open_d}\"/>\n"
+                ));
             }
-            svg.push_str("\"/>\n");
         }
         svg.push_str("  </g>\n");
     }
@@ -974,27 +1147,169 @@ fn render_print_sheet_pixmap(req: &PrintSheetRequest, dpi: u32) -> Result<(Pixma
         }
     }
 
-    // 3. Kesim çizgileri (hide_cut_lines_on_print açıkken ve görsel varken gizlenir)
-    if !req.hide_cut_lines_on_print || sheet.placed_images.is_empty() {
-        for (color, pts, closed) in &sheet.art_items {
-            let mut pb = PathBuilder::new();
+    // 3. Şekil içi görsel dolgular (her zaman basılır) + kesim çizgileri (hide_cut_lines_on_print durumuna göre)
+    let show_cut_lines = !req.hide_cut_lines_on_print || sheet.placed_images.is_empty();
+    let has_any_fill = sheet.art_items.iter().any(|it| has_active_fill(&it.fill_style));
+    let mut pattern_cache: HashMap<String, Pixmap> = HashMap::new();
+
+    for item in &sheet.art_items {
+        let mut closed_pb = PathBuilder::new();
+        let mut has_closed = false;
+        for (pts, closed) in &item.subpaths {
+            if !*closed || pts.len() < 3 {
+                continue;
+            }
             for (i, &[x, y]) in pts.iter().enumerate() {
                 if i == 0 {
-                    pb.move_to(x as f32, y as f32);
+                    closed_pb.move_to(x as f32, y as f32);
                 } else {
-                    pb.line_to(x as f32, y as f32);
+                    closed_pb.line_to(x as f32, y as f32);
                 }
             }
-            if *closed {
-                pb.close();
+            closed_pb.close();
+            has_closed = true;
+        }
+        let closed_path = if has_closed { closed_pb.finish() } else { None };
+
+        if let (Some(fs), Some(path)) = (&item.fill_style, &closed_path) {
+            if has_active_fill(&item.fill_style) {
+                let opacity = resolve_fill_opacity(fs);
+                let [bx, by, bw, bh] = item.bounds_mm;
+                let cx = (bx + bw * 0.5) as f32;
+                let cy = (by + bh * 0.5) as f32;
+                let mut paint = Paint {
+                    anti_alias: true,
+                    ..Paint::default()
+                };
+                match fs.kind.as_str() {
+                    "solid" => {
+                        let col = parse_hex_color_with_alpha(
+                            fs.color_hex.as_deref().unwrap_or("#7C3AED"),
+                            opacity,
+                        );
+                        paint.set_color(col);
+                        pixmap.fill_path(path, &paint, FillRule::EvenOdd, tf, None);
+                    }
+                    "gradient" => {
+                        let c1 = parse_hex_color_with_alpha(
+                            fs.gradient_color1.as_deref().unwrap_or("#7C3AED"),
+                            opacity,
+                        );
+                        let c2 = parse_hex_color_with_alpha(
+                            fs.gradient_color2.as_deref().unwrap_or("#10B981"),
+                            opacity,
+                        );
+                        let stops = vec![GradientStop::new(0.0, c1), GradientStop::new(1.0, c2)];
+                        let shader = if fs.gradient_type.as_deref() == Some("radial") {
+                            let r = (bw.hypot(bh) * 0.5).max(1.0) as f32;
+                            RadialGradient::new(
+                                Point::from_xy(cx, cy),
+                                Point::from_xy(cx, cy),
+                                r,
+                                stops,
+                                SpreadMode::Pad,
+                                Transform::identity(),
+                            )
+                        } else {
+                            let rad = fs.gradient_angle_deg.to_radians();
+                            let dx = rad.cos();
+                            let dy = rad.sin();
+                            let half = ((bw * dx).abs() + (bh * dy).abs()) * 0.5;
+                            LinearGradient::new(
+                                Point::from_xy(cx - (dx * half) as f32, cy - (dy * half) as f32),
+                                Point::from_xy(cx + (dx * half) as f32, cy + (dy * half) as f32),
+                                stops,
+                                SpreadMode::Pad,
+                                Transform::identity(),
+                            )
+                        };
+                        if let Some(sh) = shader {
+                            paint.shader = sh;
+                            pixmap.fill_path(path, &paint, FillRule::EvenOdd, tf, None);
+                        }
+                    }
+                    "pattern" => {
+                        if let Some(url) = fs.pattern_data_url.as_deref() {
+                            let cache_key = format!(
+                                "{}|{}|{}|{}",
+                                url.len(),
+                                &url[..url.len().min(32)],
+                                fs.pattern_mirror_x as u8,
+                                fs.pattern_mirror_y as u8
+                            );
+                            if !pattern_cache.contains_key(&cache_key) {
+                                if let Some(pm) = decode_pattern_pixmap(
+                                    url,
+                                    fs.pattern_mirror_x,
+                                    fs.pattern_mirror_y,
+                                ) {
+                                    pattern_cache.insert(cache_key.clone(), pm);
+                                }
+                            }
+                            if let Some(pm) = pattern_cache.get(&cache_key) {
+                                let tile_w = pm.width() as f32;
+                                let tile_h = pm.height() as f32;
+                                let ox = (fs.pattern_offset_x_mm * sheet.fit_scale) as f32;
+                                let oy = (-fs.pattern_offset_y_mm * sheet.fit_scale) as f32;
+                                let (sx, sy, spread) = if fs.pattern_preserve_aspect == Some(false) {
+                                    (bw as f32 / tile_w, bh as f32 / tile_h, SpreadMode::Pad)
+                                } else {
+                                    let base_span = if fs.pattern_mirror_x {
+                                        tile_w * 0.5
+                                    } else {
+                                        tile_w
+                                    };
+                                    let scale_pct = fs.pattern_scale_pct.unwrap_or(100.0).clamp(10.0, 800.0) as f32;
+                                    let s = ((scale_pct / 100.0) * 28.0 * sheet.fit_scale as f32) / base_span;
+                                    (s, s, SpreadMode::Repeat)
+                                };
+                                let pat_tf = Transform::from_translate(-tile_w * 0.5, -tile_h * 0.5)
+                                    .post_scale(sx, sy)
+                                    .post_rotate(fs.pattern_angle_deg as f32)
+                                    .post_translate(cx + ox, cy + oy);
+                                paint.shader = Pattern::new(
+                                    pm.as_ref(),
+                                    spread,
+                                    FilterQuality::Bilinear,
+                                    opacity,
+                                    pat_tf,
+                                );
+                                pixmap.fill_path(path, &paint, FillRule::EvenOdd, tf, None);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
-            if let Some(path) = pb.finish() {
+        } else if show_cut_lines && !has_any_fill {
+            if let Some(path) = &closed_path {
                 let mut paint = Paint::default();
-                paint.set_color(parse_hex_color(color));
+                paint.set_color(parse_hex_color(&item.color));
                 paint.anti_alias = true;
+                pixmap.fill_path(path, &paint, FillRule::EvenOdd, tf, None);
+            }
+        }
+
+        if show_cut_lines {
+            for (pts, closed) in &item.subpaths {
+                if *closed && has_active_fill(&item.fill_style) {
+                    continue;
+                }
                 if *closed {
-                    pixmap.fill_path(&path, &paint, FillRule::Winding, tf, None);
-                } else {
+                    continue;
+                }
+                let mut pb = PathBuilder::new();
+                for (i, &[x, y]) in pts.iter().enumerate() {
+                    if i == 0 {
+                        pb.move_to(x as f32, y as f32);
+                    } else {
+                        pb.line_to(x as f32, y as f32);
+                    }
+                }
+                if let Some(path) = pb.finish() {
+                    let mut paint = Paint::default();
+                    paint.set_color(parse_hex_color(&item.color));
+                    paint.anti_alias = true;
                     let stroke = Stroke {
                         width: 0.3,
                         ..Stroke::default()
@@ -1311,6 +1626,7 @@ mod tests {
                 rotation: 0.0,
                 corner_radius: 0.0,
                 corner_radii: None,
+                fill_style: None,
             }],
             layers: vec![LayerConfig::default()],
         }
@@ -1400,6 +1716,7 @@ mod tests {
             rotation: 0.0,
             corner_radius: 0.0,
             corner_radii: None,
+            fill_style: None,
         }];
         let out = generate_print_cut_sheet(&req).expect("preserve");
         assert!((out.fit_scale - 1.0).abs() < 1e-6);
@@ -1529,5 +1846,73 @@ mod tests {
         assert!((cal.marks[0][3] - 5.0).abs() < 0.01);
         assert_eq!(cal.cut_shapes.len(), 10);
         assert!(cal.svg_content.contains("width=\"100\" height=\"100\""));
+    }
+
+    #[test]
+    fn print_sheet_renders_solid_and_pattern_fills_even_when_cut_lines_hidden() {
+        let mut pat_img = RgbaImage::from_pixel(4, 4, Rgba([16, 185, 129, 255]));
+        pat_img.put_pixel(0, 0, Rgba([124, 58, 237, 255]));
+        let mut png_bytes = Vec::new();
+        DynamicImage::ImageRgba8(pat_img)
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), ImageFormat::Png)
+            .expect("encode pat");
+        let data_url = format!("data:image/png;base64,{}", BASE64_STD.encode(&png_bytes));
+
+        let mut req = sample_req(true, 0.0);
+        req.shapes = vec![
+            CanvasShape::Circle {
+                id: "c-fill".into(),
+                layer_id: "layer-cut".into(),
+                group_id: None,
+                cut_priority: 0,
+                power_scale: 100.0,
+                manual_tabs: vec![],
+                x: 40.0,
+                y: 80.0,
+                width: 40.0,
+                height: 40.0,
+                rotation: 0.0,
+                fill_style: Some(ShapeFillStyle {
+                    kind: "solid".into(),
+                    color_hex: Some("#EF4444".into()),
+                    ..Default::default()
+                }),
+            },
+            CanvasShape::Rect {
+                id: "r-pat".into(),
+                layer_id: "layer-cut".into(),
+                group_id: None,
+                cut_priority: 0,
+                power_scale: 100.0,
+                manual_tabs: vec![],
+                x: 100.0,
+                y: 80.0,
+                width: 40.0,
+                height: 40.0,
+                rotation: 0.0,
+                corner_radius: 0.0,
+                corner_radii: None,
+                fill_style: Some(ShapeFillStyle {
+                    kind: "pattern".into(),
+                    pattern_data_url: Some(data_url),
+                    pattern_scale_pct: Some(100.0),
+                    ..Default::default()
+                }),
+            },
+        ];
+
+        let (pixmap, _, _) = render_print_sheet_pixmap(&req, 150).expect("render");
+        let mut saw_red = false;
+        let mut saw_emerald = false;
+        for px in pixmap.data().as_chunks::<4>().0 {
+            if px[0] > 200 && px[1] < 100 && px[2] < 100 {
+                saw_red = true;
+            }
+            if px[0] < 60 && px[1] > 150 && px[2] > 100 {
+                saw_emerald = true;
+            }
+        }
+        assert!(saw_red, "Solid red fill must be rendered on print sheet");
+        assert!(saw_emerald, "Pattern emerald fill must be rendered on print sheet");
     }
 }

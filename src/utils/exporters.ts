@@ -1,5 +1,9 @@
 import type { CanvasShape, LayerConfig } from "../types";
 import { sanitizeWorkspaceMaterial, type WorkspaceMaterial } from "./workspaceMaterial";
+import {
+  sanitizeRegistrationMarkSettings,
+  type RegistrationMarkSettings,
+} from "./registrationMarks";
 import { shapeToWorldPolylines } from "./cadGeometry";
 import { bezierNodesToSvgD } from "./bezierNodes";
 
@@ -11,6 +15,8 @@ export interface ProjectFileV1 {
   layers: LayerConfig[];
   shapes: CanvasShape[];
   workspaceMaterial?: WorkspaceMaterial;
+  cuttingMatId?: string;
+  registrationMarks?: RegistrationMarkSettings;
 }
 
 export function escapeXmlAttr(raw: string): string {
@@ -64,6 +70,8 @@ export function serializeProject(
   workWidthMm: number,
   workHeightMm: number,
   workspaceMaterial?: WorkspaceMaterial,
+  cuttingMatId?: string,
+  registrationMarks?: RegistrationMarkSettings,
 ): string {
   const payload: ProjectFileV1 = {
     format: "lightcore-project",
@@ -73,6 +81,8 @@ export function serializeProject(
     layers,
     shapes,
     ...(workspaceMaterial ? { workspaceMaterial } : {}),
+    ...(cuttingMatId ? { cuttingMatId } : {}),
+    ...(registrationMarks ? { registrationMarks } : {}),
   };
   return JSON.stringify(payload, null, 2);
 }
@@ -91,6 +101,12 @@ export function parseProject(json: string): ProjectFileV1 {
     shapes: parsed.shapes,
     ...(parsed.workspaceMaterial
       ? { workspaceMaterial: sanitizeWorkspaceMaterial(parsed.workspaceMaterial) }
+      : {}),
+    ...(typeof parsed.cuttingMatId === "string" && parsed.cuttingMatId.trim()
+      ? { cuttingMatId: parsed.cuttingMatId.trim() }
+      : {}),
+    ...(parsed.registrationMarks
+      ? { registrationMarks: sanitizeRegistrationMarkSettings(parsed.registrationMarks) }
       : {}),
   };
 }

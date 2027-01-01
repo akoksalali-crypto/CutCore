@@ -375,6 +375,8 @@ export async function openProjectPath(filePath: string): Promise<boolean> {
       proj.workWidthMm,
       proj.workHeightMm,
       proj.workspaceMaterial,
+      proj.cuttingMatId,
+      proj.registrationMarks,
     );
     const baseName = filePath.split(/[/\\]/).pop() ?? filePath;
     s.addRecentProject({ path: filePath, name: baseName, savedAt: Date.now() });
@@ -509,6 +511,8 @@ export async function handleSaveProject(): Promise<void> {
       s.workWidthMm,
       s.workHeightMm,
       s.workspaceMaterial,
+      s.cuttingMatId,
+      s.registrationMarks,
     );
     const imageAssets = s.shapes
       .filter((sh): sh is ImageShape => sh.type === "image" && Boolean(sh.filePath))

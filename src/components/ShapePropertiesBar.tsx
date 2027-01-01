@@ -21,6 +21,13 @@ import { roundMm } from "../utils/coords";
 import { displayToMm, evaluateMathExpression, mmToDisplay } from "../utils/mathInput";
 import { FontPicker } from "./FontPicker";
 import { resolveVariableText } from "../utils/variableText";
+import {
+  attachTextShapeToTarget,
+  findNearestPathTarget,
+  mapFlatTextToCurve,
+  resolveAttachedCurveSubpath,
+  resolveTextFlatPaths,
+} from "../utils/textOnPath";
 import type { RefOrigin9, TextMeta, TextVectorResult, VectorShape } from "../types";
 
 const REF_GRID: Array<{ id: RefOrigin9; title: string }> = [
@@ -195,12 +202,18 @@ export function ShapePropertiesBar({ orientation = "horizontal" }: ShapeProperti
     origHeight: number;
     textMeta: TextMeta;
   } | null>(null);
+  const sliderPreDragRef = useRef<{
+    shapeId: string;
+    snapshot: Partial<VectorShape>;
+    lastPatch: Partial<VectorShape> | null;
+  } | null>(null);
   const fontsLoadedRef = useRef(false);
 
   const isHoriz = orientation === "horizontal";
 
   const {
     shapes,
+    layers,
     selectedShapeId,
     selectedShapeIds,
     activeTool,
@@ -217,6 +230,7 @@ export function ShapePropertiesBar({ orientation = "horizontal" }: ShapeProperti
     setPolygonSides,
     setPolygonStar,
     setActiveTool,
+    selectShape,
     updateShape,
     updateShapeSilent,
     translateSelected,
@@ -362,6 +376,82 @@ export function ShapePropertiesBar({ orientation = "horizontal" }: ShapeProperti
     applyTextMetaPatch({ ...shape, textMeta: baseMeta }, { fontFamily });
   };
 
+  const computePathOffsetPatch = (
+    shape: VectorShape,
+    patch: Partial<TextMeta>,
+  ): Partial<VectorShape> => {
+    const baseMeta = shape.textMeta!;
+    const nextMeta: TextMeta = { ...baseMeta, ...patch };
+    const curve = resolveAttachedCurveSubpath({ ...shape, textMeta: nextMeta }, shapes);
+    const flat = resolveTextFlatPaths({ ...shape, textMeta: nextMeta });
+    if (flat && flat.paths.length > 0 && curve) {
+      const mapped = mapFlatTextToCurve(flat.paths, curve, {
+        startOffsetMm: nextMeta.pathStartOffsetMm ?? 0,
+        normalOffsetMm: nextMeta.pathNormalOffsetMm ?? 0,
+        flipSide: Boolean(nextMeta.pathFlipSide),
+        reverse: Boolean(nextMeta.pathReverse),
+      });
+      if (mapped) {
+        return {
+          x: roundMm(mapped.x),
+          y: roundMm(mapped.y),
+          width: roundMm(mapped.width),
+          height: roundMm(mapped.height),
+          origWidth: roundMm(mapped.width),
+          origHeight: roundMm(mapped.height),
+          rotation: 0,
+          paths: mapped.paths,
+          textMeta: {
+            ...nextMeta,
+            flatPaths: flat.paths,
+            flatWidthMm: flat.widthMm,
+            flatHeightMm: flat.heightMm,
+            curvePath: curve,
+          },
+        };
+      }
+    }
+    return { textMeta: nextMeta };
+  };
+
+  const applyPathOffsetLive = (shape: VectorShape, patch: Partial<TextMeta>) => {
+    if (!shape.textMeta || shape.locked) return;
+    updateShape(shape.id, computePathOffsetPatch(shape, patch));
+  };
+
+  const applyPathOffsetSilent = (shape: VectorShape, patch: Partial<TextMeta>) => {
+    if (!shape.textMeta || shape.locked) return;
+    if (!sliderPreDragRef.current || sliderPreDragRef.current.shapeId !== shape.id) {
+      sliderPreDragRef.current = {
+        shapeId: shape.id,
+        snapshot: {
+          x: shape.x,
+          y: shape.y,
+          width: shape.width,
+          height: shape.height,
+          origWidth: shape.origWidth,
+          origHeight: shape.origHeight,
+          rotation: shape.rotation,
+          paths: shape.paths,
+          textMeta: { ...shape.textMeta },
+        },
+        lastPatch: null,
+      };
+    }
+    const nextPatch = computePathOffsetPatch(shape, patch);
+    sliderPreDragRef.current.lastPatch = nextPatch;
+    updateShapeSilent(shape.id, nextPatch);
+  };
+
+  const commitPathOffsetSlider = () => {
+    const drag = sliderPreDragRef.current;
+    sliderPreDragRef.current = null;
+    if (drag?.lastPatch) {
+      updateShapeSilent(drag.shapeId, drag.snapshot);
+      updateShape(drag.shapeId, drag.lastPatch);
+    }
+  };
+
   const applyTextMetaPatch = (shape: VectorShape, patch: Partial<TextMeta>) => {
     if (!shape.textMeta || shape.locked) return;
     const nextMeta: TextMeta = { ...shape.textMeta, ...patch };
@@ -388,10 +478,39 @@ export function ShapePropertiesBar({ orientation = "horizontal" }: ShapeProperti
           lineSpacing: nextMeta.lineSpacing,
           align: nextMeta.align,
           weld: nextMeta.weld,
-          curvePath: nextMeta.curvePath ?? null,
+          curvePath: null,
         })
         .then((res) => {
           if (reqId !== textReqRef.current) return;
+          const enrichedMeta: TextMeta = {
+            ...nextMeta,
+            flatPaths: res.paths,
+            flatWidthMm: res.widthMm,
+            flatHeightMm: res.heightMm,
+          };
+          const curve = resolveAttachedCurveSubpath({ ...shape, textMeta: enrichedMeta }, shapes);
+          if (curve) {
+            const mapped = mapFlatTextToCurve(res.paths, curve, {
+              startOffsetMm: enrichedMeta.pathStartOffsetMm ?? 0,
+              normalOffsetMm: enrichedMeta.pathNormalOffsetMm ?? 0,
+              flipSide: Boolean(enrichedMeta.pathFlipSide),
+              reverse: Boolean(enrichedMeta.pathReverse),
+            });
+            if (mapped) {
+              updateShape(shape.id, {
+                x: roundMm(mapped.x),
+                y: roundMm(mapped.y),
+                width: roundMm(mapped.width),
+                height: roundMm(mapped.height),
+                origWidth: roundMm(mapped.width),
+                origHeight: roundMm(mapped.height),
+                rotation: 0,
+                paths: mapped.paths,
+                textMeta: { ...enrichedMeta, curvePath: curve },
+              });
+              return;
+            }
+          }
           const nextW = Math.max(0.5, roundMm(res.widthMm));
           const nextH = Math.max(0.5, roundMm(res.heightMm));
           updateShape(shape.id, {
@@ -400,7 +519,7 @@ export function ShapePropertiesBar({ orientation = "horizontal" }: ShapeProperti
             height: nextH,
             origWidth: nextW,
             origHeight: nextH,
-            textMeta: nextMeta,
+            textMeta: enrichedMeta,
           });
         })
         .catch((err) => {
@@ -519,6 +638,40 @@ export function ShapePropertiesBar({ orientation = "horizontal" }: ShapeProperti
           disabled={allLocked}
           onApplyPercent={(pct) => applyMultiResize((w * pct) / 100, (h * pct) / 100)}
         />
+        {multiSelected.length === 2 && (() => {
+          const pairText = multiSelected.find(
+            (sh): sh is VectorShape => sh.type === "vector" && Boolean(sh.textMeta) && !sh.locked,
+          );
+          const pairTarget = pairText
+            ? multiSelected.find(
+                (sh) => sh.id !== pairText.id && sh.type !== "image" && !(sh.type === "vector" && sh.textMeta),
+              )
+            : null;
+          if (!pairText || !pairTarget) return null;
+          return (
+            <>
+              <div className={isHoriz ? "w-px h-5 bg-border shrink-0" : "h-px w-full bg-border"} />
+              <button
+                type="button"
+                onClick={() => {
+                  const patch = attachTextShapeToTarget(pairText, pairTarget);
+                  if (patch) {
+                    updateShape(pairText.id, patch);
+                    selectShape(pairText.id, false);
+                    pushToast("success", "Metin seçili yola oturtuldu.");
+                  } else {
+                    pushToast("warning", "Metin seçili yola oturtulamadı.");
+                  }
+                }}
+                title="Seçili canlı metni seçili şeklin yolu boyunca eğ (Text to Path)"
+                className="h-6 px-2 rounded border border-emerald-500 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-700 text-[10px] font-semibold flex items-center gap-1 shrink-0"
+              >
+                <Type className="w-3 h-3" />
+                <span>Yola Oturt (Text to Path)</span>
+              </button>
+            </>
+          );
+        })()}
       </div>
     );
   }
@@ -1076,6 +1229,181 @@ export function ShapePropertiesBar({ orientation = "horizontal" }: ShapeProperti
         <MiniNum label="X" value={roundMm(selectedTextShape.x)} disabled={locked} onChange={(v) => updateShape(selectedTextShape.id, { x: v })} />
         <MiniNum label="Y" value={roundMm(selectedTextShape.y)} disabled={locked} onChange={(v) => updateShape(selectedTextShape.id, { y: v })} />
         <MiniNum label="Açı°" value={roundMm(selectedTextShape.rotation)} disabled={locked} step={1} onChange={(v) => updateShape(selectedTextShape.id, { rotation: v })} />
+
+        {!(m.attachedPathShapeId || m.curvePath) && (() => {
+          const visibleLayers = new Set(layers.filter((l) => l.visible).map((l) => l.id));
+          const candidates = shapes.filter(
+            (sh) =>
+              sh.id !== selectedTextShape.id &&
+              sh.type !== "image" &&
+              !(sh.type === "vector" && sh.textMeta) &&
+              visibleLayers.has(sh.layerId),
+          );
+          if (candidates.length === 0) return null;
+          return (
+            <button
+              type="button"
+              disabled={locked}
+              onClick={() => {
+                const center: [number, number] = [
+                  selectedTextShape.x + selectedTextShape.width * 0.5,
+                  selectedTextShape.y + selectedTextShape.height * 0.5,
+                ];
+                const nearest =
+                  candidates.length === 1
+                    ? candidates[0]
+                    : findNearestPathTarget(center, candidates, layers, selectedTextShape.id, Infinity)?.shape ??
+                      candidates[0];
+                const patch = attachTextShapeToTarget(selectedTextShape, nearest);
+                if (patch) {
+                  updateShape(selectedTextShape.id, patch);
+                  selectShape(selectedTextShape.id, false);
+                  pushToast(
+                    "success",
+                    candidates.length === 1
+                      ? "Metin yola oturtuldu. Konum için ⊕ tutamacını sürükleyebilirsiniz."
+                      : "Metin en yakın yola oturtuldu. Farklı şekil için metin + şekli birlikte seçin veya ⊕ tutamacını sürükleyin.",
+                  );
+                } else {
+                  pushToast("warning", "Metin yola oturtulamadı.");
+                }
+              }}
+              title="Metni tuvaldeki en yakın şeklin yoluna oturt (veya ⊕ tutamacını sürükleyin)"
+              className="h-6 px-1.5 rounded border border-emerald-500/70 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 text-[10px] font-medium shrink-0 disabled:opacity-40"
+            >
+              Yola Oturt
+            </button>
+          );
+        })()}
+
+        {(m.attachedPathShapeId || m.curvePath) && (() => {
+          const targetShape = m.attachedPathShapeId
+            ? shapes.find((sh) => sh.id === m.attachedPathShapeId) ?? null
+            : null;
+          const isGuide = targetShape?.layerId === "layer-tool-1";
+          const curOffset = roundMm(m.pathNormalOffsetMm ?? 0);
+          return (
+            <>
+              <div className="w-px h-4 bg-border shrink-0" />
+              <MiniNum
+                label="Mesafe"
+                value={curOffset}
+                disabled={locked}
+                step={0.5}
+                onChange={(v) => applyPathOffsetLive(selectedTextShape, { pathNormalOffsetMm: v })}
+              />
+              <input
+                type="range"
+                min={-30}
+                max={40}
+                step={0.5}
+                disabled={locked}
+                value={Math.max(-30, Math.min(40, curOffset))}
+                onChange={(e) => {
+                  const val = Math.round(Number(e.target.value) * 10) / 10;
+                  applyPathOffsetSilent(selectedTextShape, { pathNormalOffsetMm: Math.abs(val) < 0.25 ? 0 : val });
+                }}
+                onPointerUp={commitPathOffsetSlider}
+                onKeyUp={commitPathOffsetSlider}
+                title="Yoldan dik mesafe kaydırıcısı (-30 .. +40 mm)"
+                className="w-20 h-4 accent-emerald-500 cursor-pointer shrink-0 disabled:opacity-40"
+              />
+              {Math.abs(curOffset) > 0.01 && (
+                <button
+                  type="button"
+                  disabled={locked}
+                  onClick={() => applyPathOffsetLive(selectedTextShape, { pathNormalOffsetMm: 0 })}
+                  title="Dik mesafeyi 0 mm'ye sıfırla"
+                  className="h-6 px-1 rounded border border-border bg-panel hover:border-emerald-500 text-[10px] font-mono text-muted hover:text-text shrink-0 disabled:opacity-40"
+                >
+                  0
+                </button>
+              )}
+              <MiniNum
+                label="Konum"
+                value={roundMm(m.pathStartOffsetMm ?? 0)}
+                disabled={locked}
+                step={1}
+                onChange={(v) => applyPathOffsetLive(selectedTextShape, { pathStartOffsetMm: v })}
+              />
+              <button
+                type="button"
+                disabled={locked}
+                onClick={() => applyPathOffsetLive(selectedTextShape, { pathFlipSide: !m.pathFlipSide })}
+                title="Metni yolun iç / dış tarafına al"
+                className={`h-6 px-1.5 rounded border text-[10px] shrink-0 disabled:opacity-40 ${
+                  m.pathFlipSide
+                    ? "border-emerald-500 bg-emerald-500/20 text-emerald-700 font-medium"
+                    : "border-border bg-panel text-muted hover:text-text"
+                }`}
+              >
+                {m.pathFlipSide ? "İç" : "Dış"}
+              </button>
+              <button
+                type="button"
+                disabled={locked}
+                onClick={() => applyPathOffsetLive(selectedTextShape, { pathReverse: !m.pathReverse })}
+                title="Metin yönünü ters çevir (alt yarım düz okuma)"
+                className={`h-6 px-1.5 rounded border text-[10px] shrink-0 disabled:opacity-40 ${
+                  m.pathReverse
+                    ? "border-accent bg-accent/20 text-accent font-medium"
+                    : "border-border bg-panel text-muted hover:text-text"
+                }`}
+              >
+                Ters
+              </button>
+              {targetShape && (
+                <button
+                  type="button"
+                  disabled={locked}
+                  onClick={() => {
+                    updateShape(targetShape.id, {
+                      layerId: isGuide ? "layer-cut" : "layer-tool-1",
+                    });
+                    pushToast(
+                      "info",
+                      isGuide ? "Bağlı yol tekrar kesim katmanına (C01) alındı." : "Bağlı yol kılavuz katmanına (T1 — kesilmez) alındı.",
+                    );
+                  }}
+                  title="Bağlı yolun kesilmeyecek kılavuz (T1) veya kesim (C01) olmasını değiştir"
+                  className={`h-6 px-1.5 rounded border text-[10px] shrink-0 disabled:opacity-40 ${
+                    isGuide
+                      ? "border-amber-500 bg-amber-500/20 text-amber-700 font-medium"
+                      : "border-border bg-panel text-muted hover:text-text"
+                  }`}
+                >
+                  Kılavuz
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={locked}
+                onClick={() => {
+                  const flat = m.flatPaths;
+                  const nextW = Math.max(0.5, roundMm(m.flatWidthMm ?? selectedTextShape.width));
+                  const nextH = Math.max(0.5, roundMm(m.flatHeightMm ?? selectedTextShape.height));
+                  updateShape(selectedTextShape.id, {
+                    ...(flat && flat.length > 0 ? { paths: flat, width: nextW, height: nextH, origWidth: nextW, origHeight: nextH } : {}),
+                    textMeta: {
+                      ...m,
+                      attachedPathShapeId: null,
+                      curvePath: null,
+                      pathStartOffsetMm: 0,
+                      pathNormalOffsetMm: 0,
+                      pathFlipSide: false,
+                      pathReverse: false,
+                    },
+                  });
+                  pushToast("info", "Metin yoldan ayrıldı (düz metin).");
+                }}
+                title="Metni yoldan ayır ve düz metne döndür"
+                className="h-6 px-1.5 rounded border border-border bg-panel hover:border-rose-500 text-[10px] text-rose-600 shrink-0 disabled:opacity-40"
+              >
+                Ayır
+              </button>
+            </>
+          );
+        })()}
 
         <button
           type="button"
