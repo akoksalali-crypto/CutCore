@@ -7,9 +7,9 @@ use super::plotter_catalog::find_plotter_profile;
 use super::vector_ops::{boolean_vector_ops, simplify_vector_paths};
 
 const SU_PER_MM: f64 = 20.0; // Silhouette native resolution: 1 SU = 0.05 mm
-const REGMARK_Y_ORIGIN_OFFSET_MM: f64 = 7.0; // CAMEO 5 Alpha canlı fotoğraf ölçümünde doğrulanan TB123 Y orijin ofseti
+const REGMARK_Y_ORIGIN_OFFSET_MM: f64 = 0.0; // CAMEO 5 Alpha matlı (TG1) canlı kesimde doğrulanan TB123 Y orijin ofseti
 const MATLESS_REGMARK_TOP_SEARCH_OFFSET_MM: f64 = 5.0; // TG0 (matsız) beslemede sensörün 5 mm aşağıda arama sapması
-const MATLESS_REGMARK_Y_CUT_OFFSET_MM: f64 = 15.0; // TG0 (matsız) kesimde +15 mm aşağı Y telafisi
+const MATLESS_REGMARK_Y_CUT_OFFSET_MM: f64 = 8.0; // TG0 (matsız) kesimde +8 mm aşağı Y telafisi (canlı kesimde doğrulandı)
 const ETX: u8 = 0x03;
 const MAX_GREEDY_PATHS: usize = 5000;
 
@@ -1083,7 +1083,7 @@ mod tests {
         };
         assert_eq!(
             parse_first_move_feed(&matless_job.preview_commands),
-            parse_first_move_feed(&mat_job.preview_commands) + 300
+            parse_first_move_feed(&mat_job.preview_commands) + 160
         );
     }
 
@@ -1199,7 +1199,7 @@ mod tests {
         })))
         .expect("shifted");
         let first_m = |cmds: &[String]| cmds.iter().find(|c| c.starts_with('M')).unwrap().clone();
-        // Shape at (50, 50) on 210x297 -> page (50, 247); shifted by regmark origin (12, 12 + 7) + matless +15 mm -> (38, 243) mm = (4860, 760) SU
+        // Shape at (50, 50) on 210x297 -> page (50, 247); shifted by regmark origin (12, 12) + matless +8 mm -> (38, 243) mm = (4860, 760) SU
         assert_eq!(first_m(&b.preview_commands), "M4860,760");
         assert_ne!(first_m(&b.preview_commands), first_m(&s.preview_commands));
         assert!(b.preview_commands.iter().any(|c| c == "TB51,300"));

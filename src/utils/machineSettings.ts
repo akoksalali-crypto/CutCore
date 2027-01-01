@@ -297,6 +297,22 @@ export function sanitizeMachineSettings(parsed: Partial<MachineSettings>): Machi
       mirrorHorizontal: Boolean(parsed.vinyl?.mirrorHorizontal),
       hpglEndpoint:
         typeof parsed.vinyl?.hpglEndpoint === "string" ? parsed.vinyl.hpglEndpoint.trim() : "",
+      printCalOffsetXMm:
+        typeof parsed.vinyl?.printCalOffsetXMm === "number" && Number.isFinite(parsed.vinyl.printCalOffsetXMm)
+          ? Math.max(-50, Math.min(50, Math.round(parsed.vinyl.printCalOffsetXMm * 100) / 100))
+          : 0,
+      printCalOffsetYMm:
+        typeof parsed.vinyl?.printCalOffsetYMm === "number" && Number.isFinite(parsed.vinyl.printCalOffsetYMm)
+          ? Math.max(-50, Math.min(50, Math.round(parsed.vinyl.printCalOffsetYMm * 100) / 100))
+          : 0,
+      printCalScaleXPct:
+        typeof parsed.vinyl?.printCalScaleXPct === "number" && Number.isFinite(parsed.vinyl.printCalScaleXPct)
+          ? Math.max(90, Math.min(110, Math.round(parsed.vinyl.printCalScaleXPct * 100) / 100))
+          : 100,
+      printCalScaleYPct:
+        typeof parsed.vinyl?.printCalScaleYPct === "number" && Number.isFinite(parsed.vinyl.printCalScaleYPct)
+          ? Math.max(90, Math.min(110, Math.round(parsed.vinyl.printCalScaleYPct * 100) / 100))
+          : 100,
     },
     drawbot: {
       mechanism: parsed.drawbot?.mechanism === "z_axis" ? "z_axis" : "servo",

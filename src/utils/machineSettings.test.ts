@@ -226,4 +226,28 @@ describe("machineSettings", () => {
       expect(cfg.arcToleranceMm).toBe(0.08);
     });
   });
+
+  describe("vinyl print calibration preservation", () => {
+    it("preserves and clamps printCalOffset and printCalScale fields", () => {
+      const s = sanitizeMachineSettings({
+        vinyl: {
+          mechanism: "gpgl",
+          penUpVal: 90,
+          penDownVal: 25,
+          penDwellSec: 0.08,
+          bladeOffsetMm: 0.25,
+          swivelMinAngleDeg: 20,
+          outputHpgl: false,
+          printCalOffsetXMm: -1.25,
+          printCalOffsetYMm: 7,
+          printCalScaleXPct: 100.4,
+          printCalScaleYPct: 99.6,
+        },
+      });
+      expect(s.vinyl?.printCalOffsetXMm).toBe(-1.25);
+      expect(s.vinyl?.printCalOffsetYMm).toBe(7);
+      expect(s.vinyl?.printCalScaleXPct).toBe(100.4);
+      expect(s.vinyl?.printCalScaleYPct).toBe(99.6);
+    });
+  });
 });
