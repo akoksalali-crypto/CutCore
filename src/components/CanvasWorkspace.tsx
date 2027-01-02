@@ -750,6 +750,8 @@ export function CanvasWorkspace() {
     machineSettings,
     activeTool,
     activeLayerId,
+    setActiveLayerId,
+    moveSelectedToLayer,
     polygonSides,
     polygonStar,
     polygonInnerRatio,
@@ -9961,6 +9963,39 @@ export function CanvasWorkspace() {
                 )}
 
                 <div className="my-1 border-t border-border/70" />
+                {renderGroupHeader("layer", "Katmana Taşı")}
+                {openCtxGroup === "layer" &&
+                  layers.map((ly) => {
+                    const isCurrent = ctxShape.layerId === ly.id;
+                    return (
+                      <button
+                        key={ly.id}
+                        type="button"
+                        className={subBtn}
+                        onClick={() => {
+                          closeMenu();
+                          moveSelectedToLayer(ly.id);
+                          setActiveLayerId(ly.id);
+                          pushToast(
+                            "info",
+                            `${selectedShapeIds.length > 1 ? `${selectedShapeIds.length} nesne` : "Seçili nesne"} "${ly.name}" katmanına taşındı.`,
+                          );
+                        }}
+                      >
+                        <span className="flex items-center gap-1.5 min-w-0">
+                          <span
+                            className="w-2.5 h-2.5 rounded-sm border border-black/25 shrink-0"
+                            style={{ backgroundColor: ly.swatchColor }}
+                          />
+                          <span className="truncate">
+                            {ly.name}
+                            {ly.isToolLayer ? " (Kılavuz)" : ""}
+                          </span>
+                        </span>
+                        {isCurrent && <span className="text-accent text-[10px] font-bold">●</span>}
+                      </button>
+                    );
+                  })}
                 <button
                   type="button"
                   className={menuBtn}

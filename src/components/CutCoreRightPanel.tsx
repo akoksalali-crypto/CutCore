@@ -178,7 +178,6 @@ export function CutCoreRightPanel() {
     pushToast,
   } = useAppStore();
 
-  const [focusedLayerId, setFocusedLayerId] = useState<string>("layer-cut");
   const [labelFillOrder, setLabelFillOrder] = useState<LabelFillOrder>("block");
   const [stickerCutMode, setStickerCutMode] = useState<StickerCutMode>("kiss_die");
   const [stickerBorderMm, setStickerBorderMm] = useState(2.0);
@@ -498,7 +497,16 @@ export function CutCoreRightPanel() {
     }
   };
 
-  const focusedLayer = layers.find((l) => l.id === focusedLayerId) ?? layers[0] ?? null;
+  const focusedLayer = layers.find((l) => l.id === activeLayerId) ?? layers[0] ?? null;
+
+  const selectedLayerIds = useMemo(() => {
+    const idSet = new Set(selectedShapeIds);
+    const out = new Set<string>();
+    for (const sh of shapes) {
+      if (idSet.has(sh.id)) out.add(sh.layerId);
+    }
+    return out;
+  }, [shapes, selectedShapeIds]);
 
   const layerCounts = useMemo(() => {
     const map = new Map<string, number>();
@@ -2514,13 +2522,16 @@ export function CutCoreRightPanel() {
           {layers.map((layer) => {
             const count = layerCounts.get(layer.id) ?? 0;
             const isFocused = focusedLayer?.id === layer.id;
+            const hasSelected = selectedLayerIds.has(layer.id);
+            const canAssignHere =
+              selectedShapeIds.length > 0 &&
+              !(selectedLayerIds.size === 1 && hasSelected);
             const spd = layer.vinylSpeed ?? Math.max(1, Math.round(layer.speedMmMin / 60));
             const force = layer.vinylForce ?? 18;
             return (
               <div
                 key={layer.id}
                 onClick={(e) => {
-                  setFocusedLayerId(layer.id);
                   setActiveLayerId(layer.id);
                   if (e.shiftKey) {
                     selectShapes(shapes.filter((s) => s.layerId === layer.id).map((s) => s.id));
@@ -2535,12 +2546,37 @@ export function CutCoreRightPanel() {
                   className="w-2.5 h-2.5 rounded-sm border border-black/25 shrink-0"
                   style={{ backgroundColor: layer.swatchColor }}
                 />
-                <span className="truncate font-medium text-text flex-1">
-                  {layer.name} <span className="font-mono text-muted">({count})</span>
+                <span className="truncate font-medium text-text flex-1 flex items-center gap-1 min-w-0">
+                  <span className="truncate">
+                    {layer.name} <span className="font-mono text-muted">({count})</span>
+                  </span>
+                  {hasSelected && (
+                    <span className="px-1 py-0 rounded bg-accent/20 text-accent text-[8.5px] font-semibold shrink-0">
+                      Seçili
+                    </span>
+                  )}
                 </span>
+                {canAssignHere && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      moveSelectedToLayer(layer.id);
+                      setActiveLayerId(layer.id);
+                      pushToast(
+                        "info",
+                        `${selectedShapeIds.length > 1 ? `${selectedShapeIds.length} nesne` : "Seçili nesne"} "${layer.name}" katmanına taşındı.`,
+                      );
+                    }}
+                    title={`Seçili nesneleri "${layer.name}" katmanına taşı`}
+                    className="h-4 px-1.5 rounded border border-emerald-500/40 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-700 text-[8.5px] font-semibold shrink-0"
+                  >
+                    → Ata
+                  </button>
+                )}
                 {!layer.isToolLayer && (
                   <span className="font-mono text-[9px] text-muted whitespace-nowrap">
-                    T{layer.vinylToolHolder ?? 1}·V{spd}·F{force}
+                    T{layer.vinylToolHolder ?? 1}·F{force}·S{spd}
                   </span>
                 )}
                 <button
@@ -2595,8 +2631,14 @@ export function CutCoreRightPanel() {
                 {selectedShapeIds.length > 0 && (
                   <button
                     type="button"
-                    onClick={() => moveSelectedToLayer(focusedLayer.id)}
-                    className="h-5 px-1.5 rounded border border-emerald-500/40 bg-emerald-500/15 text-emerald-700 text-[9px] font-medium"
+                    onClick={() => {
+                      moveSelectedToLayer(focusedLayer.id);
+                      pushToast(
+                        "info",
+                        `${selectedShapeIds.length > 1 ? `${selectedShapeIds.length} nesne` : "Seçili nesne"} "${focusedLayer.name}" katmanına taşındı.`,
+                      );
+                    }}
+                    className="h-5 px-1.5 rounded border border-emerald-500/40 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-700 text-[9px] font-medium"
                   >
                     Seçimi Ata
                   </button>

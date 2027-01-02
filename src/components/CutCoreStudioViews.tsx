@@ -352,6 +352,7 @@ export function CutCoreStudioViews() {
       setTab("printcut");
     } else if (activeWorkspaceTab === "send") {
       setTab("cameo");
+      setSilPreviewOnlyLayerId(null);
       if (printPreview) {
         setSilRegBox(printPreview.regmarkBoxMm);
       }
@@ -611,6 +612,17 @@ export function CutCoreStudioViews() {
   const printPreviewRef = useRef<typeof printPreview>(null);
   printPreviewRef.current = printPreview;
   const [cameoSyncedShapes, setCameoSyncedShapes] = useState<VectorShape[] | null>(null);
+  const cameoSyncedSourceShapesRef = useRef<CanvasShape[] | null>(null);
+  useEffect(() => {
+    if (
+      cameoSyncedShapes !== null &&
+      cameoSyncedSourceShapesRef.current !== null &&
+      shapes !== cameoSyncedSourceShapesRef.current
+    ) {
+      cameoSyncedSourceShapesRef.current = null;
+      setCameoSyncedShapes(null);
+    }
+  }, [shapes, cameoSyncedShapes]);
   const [liveDragGroupIds, setLiveDragGroupIds] = useState<Set<string>>(new Set());
   const [history, setHistory] = useState<VinylHistoryState<VinylModalSnapshot>>(() =>
     createVinylHistory<VinylModalSnapshot>(40),
@@ -1470,6 +1482,7 @@ export function CutCoreStudioViews() {
           ? [snap.selectedPrintShapeId]
           : [],
     );
+    cameoSyncedSourceShapesRef.current = snap.cameoSyncedShapes ? shapes : null;
     setCameoSyncedShapes(snap.cameoSyncedShapes);
     setSilMediaW(snap.silMediaW);
     setSilMediaH(snap.silMediaH);
@@ -2205,9 +2218,10 @@ export function CutCoreStudioViews() {
 
   const currentSilReq = (onlyLayerId?: string) => {
     const baseShapes = cameoSyncedShapes ?? shapes;
-    const filteredLayers = onlyLayerId
-      ? layers.filter((l) => l.id === onlyLayerId)
-      : layers.filter((l) => !silDisabledLayerIds.has(l.id));
+    const filteredLayers = (onlyLayerId
+      ? layers.filter((l) => l.id === onlyLayerId && !l.isToolLayer)
+      : layers.filter((l) => !l.isToolLayer && !silDisabledLayerIds.has(l.id))
+    ).map((l) => ({ ...l, visible: true, output: true }));
     const allowedIds = new Set(filteredLayers.map((l) => l.id));
     const filteredShapes = baseShapes.filter((sh) => allowedIds.has(sh.layerId));
     return {
@@ -4064,6 +4078,7 @@ export function CutCoreStudioViews() {
                         tab: "cameo",
                       });
                       recordHistory("Yerleşimi Cameo'ya aktar", before, after, false);
+                      cameoSyncedSourceShapesRef.current = shapes;
                       setCameoSyncedShapes(nextCameoSynced);
                       setSilMediaW(printPreview.pageWidthMm);
                       setSilMediaH(printPreview.pageHeightMm);
@@ -4071,6 +4086,7 @@ export function CutCoreStudioViews() {
                       setSilRegQuad(nextRegQuad);
                       setSilRegBox(printPreview.regmarkBoxMm);
                       setSilMirror(false);
+                      setSilDisabledLayerIds(new Set());
                       setSilPreviewOnlyLayerId(null);
                       setTab("cameo");
                       setActiveWorkspaceTab("send");
@@ -4836,6 +4852,7 @@ export function CutCoreStudioViews() {
             layerCounts.set(sh.layerId, (layerCounts.get(sh.layerId) ?? 0) + 1);
           }
           const queueLayers = layers.filter((l) => !l.isToolLayer && layerCounts.has(l.id));
+          const toolLayerEntries = layers.filter((l) => l.isToolLayer && layerCounts.has(l.id));
           const enabledLayers = queueLayers.filter((l) => !silDisabledLayerIds.has(l.id));
           const totalActiveShapes = enabledLayers.reduce(
             (acc, l) => acc + (layerCounts.get(l.id) ?? 0),
@@ -5627,15 +5644,63 @@ export function CutCoreStudioViews() {
           );
 
           const renderLayersBody = () => {
+            const targetCutLayer =
+              layers.find((l) => l.id === "layer-draw" && !l.isToolLayer) ??
+              layers.find((l) => !l.isToolLayer) ??
+              null;
+            const toolNotice = toolLayerEntries.length > 0 && (
+              <div className="rounded-lg border border-amber-500/50 bg-amber-500/10 p-2.5 space-y-1.5 text-[10.5px] text-amber-800">
+                <div className="flex items-start gap-1.5 leading-snug">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-600" />
+                  <span>
+                    <strong>Kılavuz katmanı kesime girmez:</strong>{" "}
+                    {toolLayerEntries
+                      .map((l) => `${l.name} (${layerCounts.get(l.id) ?? 0})`)
+                      .join(", ")}{" "}
+                    nesneleri kılavuz (T1/T2) katmanında olduğu için gizlendi.
+                  </span>
+                </div>
+                {targetCutLayer && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const toolLayerIds = new Set(toolLayerEntries.map((l) => l.id));
+                      const st = useAppStore.getState();
+                      const moveIds = st.shapes
+                        .filter((sh) => sh.type !== "image" && toolLayerIds.has(sh.layerId))
+                        .map((sh) => sh.id);
+                      if (moveIds.length === 0) return;
+                      st.selectShapes(moveIds);
+                      st.moveSelectedToLayer(targetCutLayer.id);
+                      st.setActiveLayerId(targetCutLayer.id);
+                      cameoSyncedSourceShapesRef.current = null;
+                      setCameoSyncedShapes(null);
+                      setSilPreviewOnlyLayerId(null);
+                      pushToast(
+                        "success",
+                        `${moveIds.length} nesne "${targetCutLayer.name}" katmanına taşındı.`,
+                      );
+                    }}
+                    className="w-full h-6 px-2 rounded border border-amber-500/50 bg-panel hover:bg-amber-500/20 text-amber-900 font-semibold text-[10px]"
+                  >
+                    &ldquo;{targetCutLayer.name}&rdquo; Katmanına Taşı
+                  </button>
+                )}
+              </div>
+            );
             if (queueLayers.length === 0) {
               return (
-                <div className="rounded-lg border border-dashed border-border bg-panel/40 p-4 text-center text-[11px] text-muted">
-                  Kesilebilir vektör katmanı yok.
+                <div className="space-y-2.5">
+                  {toolNotice}
+                  <div className="rounded-lg border border-dashed border-border bg-panel/40 p-4 text-center text-[11px] text-muted">
+                    Kesilebilir vektör katmanı yok.
+                  </div>
                 </div>
               );
             }
             return (
               <div className="space-y-2.5">
+                {toolNotice}
                 {queueLayers.map((layer, idx) => {
                   const enabled = !silDisabledLayerIds.has(layer.id);
                   const count = layerCounts.get(layer.id) ?? 0;
@@ -5804,6 +5869,11 @@ export function CutCoreStudioViews() {
                         {!enabled && (
                           <span className="px-1.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/40 text-[9.5px] text-amber-700 font-medium">
                             Atlanacak
+                          </span>
+                        )}
+                        {enabled && (!layer.output || !layer.visible) && (
+                          <span className="px-1.5 py-0.5 rounded-full bg-sky-500/15 border border-sky-500/40 text-[9.5px] text-sky-700 font-medium">
+                            Tasarımda kapalı (Gönderde aktif)
                           </span>
                         )}
                         {hasWarn && (
@@ -6394,6 +6464,7 @@ export function CutCoreStudioViews() {
                                 const before = captureSnapshot();
                                 const after = captureSnapshot({ cameoSyncedShapes: null });
                                 recordHistory("Cameo yerleşim kilidini kaldır", before, after, false);
+                                cameoSyncedSourceShapesRef.current = null;
                                 setCameoSyncedShapes(null);
                                 setSilPreviewOnlyLayerId(null);
                               }}

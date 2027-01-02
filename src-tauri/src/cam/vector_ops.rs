@@ -60,6 +60,120 @@ fn subpaths_to_shapes(paths: &[VectorSubpath]) -> Shapes2D {
     shapes
 }
 
+fn contour_bbox(pts: &[Pt]) -> (f64, f64, f64, f64) {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &[x, y] in pts {
+        if x < min_x { min_x = x; }
+        if y < min_y { min_y = y; }
+        if x > max_x { max_x = x; }
+        if y > max_y { max_y = y; }
+    }
+    (min_x, min_y, max_x, max_y)
+}
+
+fn point_in_contour(p: Pt, poly: &[Pt]) -> bool {
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let yi = poly[i][1];
+        let yj = poly[j][1];
+        if (yi > p[1]) != (yj > p[1]) {
+            let x_int = (poly[j][0] - poly[i][0]) * (p[1] - yi) / (yj - yi) + poly[i][0];
+            if p[0] < x_int {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
+}
+
+fn contour_strictly_inside(
+    inner: &[Pt],
+    ib: (f64, f64, f64, f64),
+    inner_abs_area: f64,
+    outer: &[Pt],
+    ob: (f64, f64, f64, f64),
+    outer_abs_area: f64,
+) -> bool {
+    if inner_abs_area + 1e-4 >= outer_abs_area {
+        return false;
+    }
+    if !(ib.0 > ob.0 + 1e-6 && ib.2 < ob.2 - 1e-6 && ib.1 > ob.1 + 1e-6 && ib.3 < ob.3 - 1e-6) {
+        return false;
+    }
+    inner.iter().all(|&pt| point_in_contour(pt, outer))
+}
+
+fn subpaths_to_oriented_shapes(paths: &[VectorSubpath]) -> Shapes2D {
+    let cleaned: Vec<Contour> = paths
+        .iter()
+        .filter(|sub| sub.points.len() >= 3)
+        .filter_map(|sub| clean_closed_contour(sub.points.clone()))
+        .collect();
+    let n = cleaned.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let meta: Vec<((f64, f64, f64, f64), f64)> = cleaned
+        .iter()
+        .map(|c| (contour_bbox(c), signed_area(c)))
+        .collect();
+
+    let depths: Vec<usize> = if n <= 2000 {
+        (0..n)
+            .map(|i| {
+                let (ib, i_area) = meta[i];
+                let i_abs = i_area.abs();
+                let mut depth = 0_usize;
+                for j in 0..n {
+                    if i == j {
+                        continue;
+                    }
+                    let (ob, o_area) = meta[j];
+                    if contour_strictly_inside(&cleaned[i], ib, i_abs, &cleaned[j], ob, o_area.abs()) {
+                        depth += 1;
+                    }
+                }
+                depth
+            })
+            .collect()
+    } else {
+        vec![0; n]
+    };
+
+    let mut shapes = Vec::with_capacity(n);
+    for (i, mut c) in cleaned.into_iter().enumerate() {
+        let area = meta[i].1;
+        let should_be_ccw = depths[i].is_multiple_of(2);
+        if (should_be_ccw && area < 0.0) || (!should_be_ccw && area > 0.0) {
+            c.reverse();
+        }
+        shapes.push(vec![c]);
+    }
+    shapes
+}
+
+pub fn weld_shape_groups(groups: &[Vec<VectorSubpath>]) -> Result<Vec<VectorSubpath>, String> {
+    let mut all_shapes: Shapes2D = Vec::new();
+    for group in groups {
+        all_shapes.extend(subpaths_to_oriented_shapes(group));
+    }
+    if all_shapes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let empty: Shapes2D = Vec::new();
+    let result = all_shapes.overlay(&empty, OverlayRule::Union, FillRule::NonZero);
+    Ok(shapes_to_subpaths(result, false))
+}
+
 fn shapes_to_subpaths(shapes: Shapes2D, outer_only: bool) -> Vec<VectorSubpath> {
     let mut out = Vec::new();
     for shape in shapes {
@@ -102,11 +216,13 @@ pub fn boolean_vector_ops(
 
     let result = match op {
         "weld" | "union" => {
-            if clip_shapes.is_empty() {
+            let subj_oriented = subpaths_to_oriented_shapes(subject);
+            let clip_oriented = subpaths_to_oriented_shapes(clip);
+            if clip_oriented.is_empty() {
                 let empty: Shapes2D = Vec::new();
-                subj_shapes.overlay(&empty, OverlayRule::Union, FillRule::EvenOdd)
+                subj_oriented.overlay(&empty, OverlayRule::Union, FillRule::NonZero)
             } else {
-                subj_shapes.overlay(&clip_shapes, OverlayRule::Union, FillRule::EvenOdd)
+                subj_oriented.overlay(&clip_oriented, OverlayRule::Union, FillRule::NonZero)
             }
         }
         "subtract" | "difference" => {
@@ -148,9 +264,11 @@ pub fn boolean_assistant_preview(
     if subj_shapes.is_empty() || clip_shapes.is_empty() {
         return Err("Boolean Assistant için en az 2 kapalı vektör/şekil seçilmelidir.".to_string());
     }
+    let subj_oriented = subpaths_to_oriented_shapes(subject);
+    let clip_oriented = subpaths_to_oriented_shapes(clip);
     Ok(BooleanAssistantResult {
         union: shapes_to_subpaths(
-            subj_shapes.overlay(&clip_shapes, OverlayRule::Union, FillRule::EvenOdd),
+            subj_oriented.overlay(&clip_oriented, OverlayRule::Union, FillRule::NonZero),
             false,
         ),
         subtract: shapes_to_subpaths(
@@ -2230,6 +2348,78 @@ mod tests {
         assert!((total_area(&prev.subtract_ba) - 50.0).abs() < 0.1);
         assert!((total_area(&prev.intersect) - 50.0).abs() < 0.1);
         assert!((total_area(&prev.xor) - 100.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn weld_overlapping_rects_and_circle_in_subject_produces_single_outline() {
+        let r1 = VectorSubpath {
+            points: vec![[0.0, 0.0], [40.0, 0.0], [40.0, 20.0], [0.0, 20.0]],
+            closed: true,
+            ..Default::default()
+        };
+        let r2 = VectorSubpath {
+            points: vec![[20.0, 10.0], [60.0, 10.0], [60.0, 30.0], [20.0, 30.0]],
+            closed: true,
+            ..Default::default()
+        };
+        let mut circ_pts = Vec::with_capacity(48);
+        for i in 0..48 {
+            let a = std::f64::consts::TAU * (i as f64) / 48.0;
+            circ_pts.push([30.0 + 12.0 * a.cos(), 15.0 + 12.0 * a.sin()]);
+        }
+        let c = VectorSubpath {
+            points: circ_pts,
+            closed: true,
+            ..Default::default()
+        };
+        let welded = boolean_vector_ops(&[r1, r2, c], &[], "weld").expect("weld");
+        assert_eq!(welded.len(), 1, "expected 1 fused contour, got {}", welded.len());
+        let area = total_area(&welded);
+        // r1=800 + r2=800 - overlap(20x10=200) = 1400, plus circle lobes exceeding box (~1400 + small area)
+        assert!(area > 1400.0 && area < 1650.0, "unexpected union area={area}");
+    }
+
+    #[test]
+    fn weld_preserves_compound_letter_hole_while_fusing_overlap() {
+        let outer = VectorSubpath {
+            points: vec![[0.0, 0.0], [40.0, 0.0], [40.0, 40.0], [0.0, 40.0]],
+            closed: true,
+            ..Default::default()
+        };
+        let hole = VectorSubpath {
+            points: vec![[10.0, 10.0], [30.0, 10.0], [30.0, 30.0], [10.0, 30.0]],
+            closed: true,
+            ..Default::default()
+        };
+        let overlap = VectorSubpath {
+            points: vec![[32.0, 0.0], [60.0, 0.0], [60.0, 40.0], [32.0, 40.0]],
+            closed: true,
+            ..Default::default()
+        };
+        let welded = boolean_vector_ops(&[outer, hole, overlap], &[], "weld").expect("weld");
+        assert_eq!(welded.len(), 2, "expected outer + preserved hole, got {}", welded.len());
+        let mut areas: Vec<f64> = welded.iter().map(|p| signed_area(&p.points).abs()).collect();
+        areas.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert!((areas[0] - 400.0).abs() < 1.0, "unexpected hole area={}", areas[0]);
+        assert!((areas[1] - 2400.0).abs() < 1.0, "unexpected outer area={}", areas[1]);
+    }
+
+    #[test]
+    fn weld_shape_groups_absorbs_inner_solid_shape_without_punching_hole() {
+        let big = VectorSubpath {
+            points: vec![[0.0, 0.0], [50.0, 0.0], [50.0, 50.0], [0.0, 50.0]],
+            closed: true,
+            ..Default::default()
+        };
+        let small = VectorSubpath {
+            points: vec![[15.0, 15.0], [35.0, 15.0], [35.0, 35.0], [15.0, 35.0]],
+            closed: true,
+            ..Default::default()
+        };
+        let welded = weld_shape_groups(&[vec![big], vec![small]]).expect("weld groups");
+        assert_eq!(welded.len(), 1, "expected inner solid absorbed, got {}", welded.len());
+        let area = total_area(&welded);
+        assert!((area - 2500.0).abs() < 1.0, "unexpected area={area}");
     }
 
     #[test]

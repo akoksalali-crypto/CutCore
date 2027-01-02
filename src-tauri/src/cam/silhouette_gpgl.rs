@@ -4,7 +4,7 @@ use super::gcode_engine::{
     shape_layer_id, shape_to_polylines_with_flags, CanvasShape, LayerConfig, VectorSubpath,
 };
 use super::plotter_catalog::find_plotter_profile;
-use super::vector_ops::{boolean_vector_ops, simplify_vector_paths};
+use super::vector_ops::{simplify_vector_paths, weld_shape_groups};
 
 const SU_PER_MM: f64 = 20.0; // Silhouette native resolution: 1 SU = 0.05 mm
 const REGMARK_Y_ORIGIN_OFFSET_MM: f64 = 0.0; // CAMEO 5 Alpha matlı (TG1) canlı kesimde doğrulanan TB123 Y orijin ofseti
@@ -12,6 +12,8 @@ const MATLESS_REGMARK_TOP_SEARCH_OFFSET_MM: f64 = 5.0; // TG0 (matsız) beslemed
 const MATLESS_REGMARK_Y_CUT_OFFSET_MM: f64 = 8.0; // TG0 (matsız) kesimde +8 mm aşağı Y telafisi (canlı kesimde doğrulandı)
 const ETX: u8 = 0x03;
 const MAX_GREEDY_PATHS: usize = 5000;
+const ROLLER_STRIP_MM: f64 = 35.0;
+const UNLOCKED_PARENT_BONUS_MM: f64 = 10.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -336,6 +338,23 @@ fn point_in_poly(pt: [f64; 2], poly: &[[f64; 2]]) -> bool {
     inside
 }
 
+fn closest_path_entry(pts: &[[f64; 2]], closed: bool, cur: [f64; 2]) -> (f64, bool) {
+    if pts.is_empty() {
+        return (0.0, false);
+    }
+    let d_start = (pts[0][0] - cur[0]).hypot(pts[0][1] - cur[1]);
+    if closed || pts.len() < 2 {
+        return (d_start, false);
+    }
+    let last = pts[pts.len() - 1];
+    let d_end = (last[0] - cur[0]).hypot(last[1] - cur[1]);
+    if d_end + 1e-6 < d_start {
+        (d_end, true)
+    } else {
+        (d_start, false)
+    }
+}
+
 fn order_paths(
     paths: Vec<(Vec<[f64; 2]>, bool)>,
     media_height_mm: f64,
@@ -347,64 +366,67 @@ fn order_paths(
         return paths;
     }
 
+    if cut_order == "none" && !interior_first {
+        return paths;
+    }
+
+    let bboxes: Vec<(f64, f64, f64, f64)> = paths.iter().map(|(pts, _)| path_bbox(pts)).collect();
+    // feed_top: GP-GL'de üstten aşağı besleme ekseni (yüksek Y önce kesilir)
+    let feed_top: Vec<f64> = bboxes
+        .iter()
+        .map(|b| (media_height_mm - b.3).max(0.0))
+        .collect();
+    let strip_idx: Vec<i64> = feed_top
+        .iter()
+        .map(|&ft| (ft / ROLLER_STRIP_MM).floor() as i64)
+        .collect();
+
+    // Çok yoğun dosyalarda (O(n log n)) yılan-şerit sıralaması kullan
+    if n > MAX_GREEDY_PATHS && (cut_order == "roller" || cut_order == "speed") {
+        let mut idxs: Vec<usize> = (0..n).collect();
+        idxs.sort_by(|&a, &b| {
+            strip_idx[a].cmp(&strip_idx[b]).then_with(|| {
+                let ka = if strip_idx[a] % 2 == 0 {
+                    bboxes[a].0
+                } else {
+                    -bboxes[a].2
+                };
+                let kb = if strip_idx[b] % 2 == 0 {
+                    bboxes[b].0
+                } else {
+                    -bboxes[b].2
+                };
+                ka.partial_cmp(&kb).unwrap_or(std::cmp::Ordering::Equal)
+            })
+        });
+        return idxs
+            .into_iter()
+            .map(|i| {
+                let (mut pts, closed) = paths[i].clone();
+                if !closed && pts.len() >= 2 {
+                    let s = strip_idx[i];
+                    let first_x = pts[0][0];
+                    let last_x = pts[pts.len() - 1][0];
+                    if (s % 2 == 0 && first_x > last_x) || (s % 2 != 0 && first_x < last_x) {
+                        pts.reverse();
+                    }
+                }
+                (pts, closed)
+            })
+            .collect();
+    }
+
     let eff_order = if n > MAX_GREEDY_PATHS && cut_order == "speed" {
         "roller"
     } else {
         cut_order
     };
 
-    if eff_order == "none" && !interior_first {
-        return paths;
-    }
-
-    let bboxes: Vec<(f64, f64, f64, f64)> = paths.iter().map(|(pts, _)| path_bbox(pts)).collect();
-    // feed_top_y: GP-GL'de üstten aşağı besleme ekseni (yüksek Y önce kesilir)
-    let feed_top: Vec<f64> = bboxes.iter().map(|b| media_height_mm - b.3).collect();
-
-    if !interior_first {
-        let mut idxs: Vec<usize> = (0..n).collect();
-        if eff_order == "roller" {
-            idxs.sort_by(|&a, &b| {
-                feed_top[a]
-                    .partial_cmp(&feed_top[b])
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            return idxs.into_iter().map(|i| paths[i].clone()).collect();
-        }
-        if eff_order == "speed" {
-            let mut done = vec![false; n];
-            let mut cur = [0.0, media_height_mm];
-            let mut ordered = Vec::with_capacity(n);
-            for _ in 0..n {
-                let mut best = None;
-                let mut best_d = f64::INFINITY;
-                for (i, (pts, _)) in paths.iter().enumerate() {
-                    if done[i] || pts.is_empty() {
-                        continue;
-                    }
-                    let d = (pts[0][0] - cur[0]).hypot(pts[0][1] - cur[1]);
-                    if d < best_d {
-                        best_d = d;
-                        best = Some(i);
-                    }
-                }
-                let Some(idx) = best else { break };
-                done[idx] = true;
-                if let Some(&last) = paths[idx].0.last() {
-                    cur = last;
-                }
-                ordered.push(paths[idx].clone());
-            }
-            return ordered;
-        }
-        return paths;
-    }
-
     // İç konturlar dış çerçeveden önce kesilir (Kahn bağımlılık sıralaması)
     let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut in_deg = vec![0_usize; n];
 
-    if n <= 2000 {
+    if interior_first && n <= 2000 {
         for outer in 0..n {
             if !paths[outer].1 || paths[outer].0.len() < 3 {
                 continue;
@@ -426,39 +448,85 @@ fn order_paths(
     }
 
     let mut placed = vec![false; n];
+    let mut just_unlocked = vec![false; n];
     let mut out = Vec::with_capacity(n);
     let mut cur = [0.0, media_height_mm];
 
     while out.len() < n {
-        let mut best = None;
-        let mut best_score = f64::INFINITY;
-        for i in 0..n {
-            if placed[i] || in_deg[i] > 0 {
-                continue;
-            }
-            let score = match eff_order {
-                "speed" => {
-                    let s = paths[i].0.first().copied().unwrap_or([0.0, 0.0]);
-                    (s[0] - cur[0]).hypot(s[1] - cur[1])
+        let mut best: Option<(usize, bool)> = None;
+
+        if eff_order == "none" {
+            for i in 0..n {
+                if !placed[i] && in_deg[i] == 0 {
+                    best = Some((i, false));
+                    break;
                 }
-                "none" => i as f64,
-                _ => feed_top[i],
-            };
-            if score < best_score {
-                best_score = score;
-                best = Some(i);
+            }
+        } else if eff_order == "speed" {
+            let mut best_score = f64::INFINITY;
+            for i in 0..n {
+                if placed[i] || in_deg[i] > 0 {
+                    continue;
+                }
+                let (dist, rev) = closest_path_entry(&paths[i].0, paths[i].1, cur);
+                let eff_dist = if just_unlocked[i] {
+                    (dist - UNLOCKED_PARENT_BONUS_MM).max(0.0)
+                } else {
+                    dist
+                };
+                if eff_dist < best_score {
+                    best_score = eff_dist;
+                    best = Some((i, rev));
+                }
+            }
+        } else {
+            // "roller": Şeritli rulo optimizasyonu (yatay şeritte en yakın komşu)
+            let mut min_strip = i64::MAX;
+            for i in 0..n {
+                if !placed[i] && in_deg[i] == 0 && strip_idx[i] < min_strip {
+                    min_strip = strip_idx[i];
+                }
+            }
+            let mut best_score = f64::INFINITY;
+            for i in 0..n {
+                if placed[i] || in_deg[i] > 0 || strip_idx[i] != min_strip {
+                    continue;
+                }
+                let (dist, rev) = closest_path_entry(&paths[i].0, paths[i].1, cur);
+                let eff_dist = if just_unlocked[i] {
+                    (dist - UNLOCKED_PARENT_BONUS_MM).max(0.0)
+                } else {
+                    dist
+                };
+                if eff_dist < best_score {
+                    best_score = eff_dist;
+                    best = Some((i, rev));
+                }
             }
         }
+
         // Döngü emniyeti
-        let idx = best.unwrap_or_else(|| (0..n).find(|&i| !placed[i]).unwrap_or(0));
+        let (idx, should_reverse) = best.unwrap_or_else(|| {
+            let fallback = (0..n).find(|&i| !placed[i]).unwrap_or(0);
+            (fallback, false)
+        });
         placed[idx] = true;
+        just_unlocked.fill(false);
         for &parent in &children[idx] {
             in_deg[parent] = in_deg[parent].saturating_sub(1);
+            if in_deg[parent] == 0 && !placed[parent] {
+                just_unlocked[parent] = true;
+            }
         }
-        if let Some(&last) = paths[idx].0.last() {
-            cur = last;
+
+        let (mut pts, closed) = paths[idx].clone();
+        if should_reverse && !closed && pts.len() >= 2 {
+            pts.reverse();
         }
-        out.push(paths[idx].clone());
+        if !pts.is_empty() {
+            cur = if closed { pts[0] } else { pts[pts.len() - 1] };
+        }
+        out.push((pts, closed));
     }
     out
 }
@@ -674,14 +742,31 @@ pub fn build_silhouette_job(req: &SilhouetteJobRequest) -> Result<SilhouetteBuil
             continue;
         }
         let mut raw_paths: Vec<(Vec<[f64; 2]>, bool)> = Vec::new();
+        let mut shape_closed_groups: Vec<Vec<VectorSubpath>> = Vec::new();
+        let mut open_items: Vec<(Vec<[f64; 2]>, bool)> = Vec::new();
         for shape in &req.shapes {
             if matches!(shape, CanvasShape::Image { .. }) || shape_layer_id(shape) != layer.id {
                 continue;
             }
+            let mut this_closed: Vec<VectorSubpath> = Vec::new();
             for (pts, closed, _is_ext) in shape_to_polylines_with_flags(shape) {
                 if pts.len() >= 2 {
+                    if req.weld_on_cut {
+                        if closed && pts.len() >= 3 {
+                            this_closed.push(VectorSubpath {
+                                points: pts.clone(),
+                                closed: true,
+                                ..Default::default()
+                            });
+                        } else {
+                            open_items.push((pts.clone(), false));
+                        }
+                    }
                     raw_paths.push((pts, closed));
                 }
+            }
+            if req.weld_on_cut && !this_closed.is_empty() {
+                shape_closed_groups.push(this_closed);
             }
         }
         if raw_paths.is_empty() {
@@ -690,26 +775,16 @@ pub fn build_silhouette_job(req: &SilhouetteJobRequest) -> Result<SilhouetteBuil
 
         // Kesimde otomatik kaynaklama (Weld on Cut)
         if req.weld_on_cut {
-            let mut closed_subs = Vec::new();
-            let mut open_items = Vec::new();
-            for (pts, closed) in &raw_paths {
-                if *closed && pts.len() >= 3 {
-                    closed_subs.push(VectorSubpath {
-                        points: pts.clone(),
-                        closed: true,
-                        ..Default::default()
-                    });
-                } else {
-                    open_items.push((pts.clone(), false));
-                }
-            }
-            if closed_subs.len() >= 2 && closed_subs.len() <= MAX_GREEDY_PATHS {
-                if let Ok(welded) = boolean_vector_ops(&closed_subs, &[], "weld") {
-                    raw_paths = welded
-                        .into_iter()
-                        .map(|sp| (sp.points, sp.closed))
-                        .chain(open_items)
-                        .collect();
+            let total_closed: usize = shape_closed_groups.iter().map(|g| g.len()).sum();
+            if (2..=MAX_GREEDY_PATHS).contains(&total_closed) {
+                if let Ok(welded) = weld_shape_groups(&shape_closed_groups) {
+                    if !welded.is_empty() {
+                        raw_paths = welded
+                            .into_iter()
+                            .map(|sp| (sp.points, sp.closed))
+                            .chain(open_items)
+                            .collect();
+                    }
                 }
             }
         }
@@ -1292,11 +1367,116 @@ mod tests {
     }
 
     #[test]
+    fn roller_order_avoids_left_right_zigzag_within_horizontal_band() {
+        let mk_sq = |x: f64, y: f64| {
+            (
+                vec![[x, y], [x + 10.0, y], [x + 10.0, y + 10.0], [x, y + 10.0]],
+                true,
+            )
+        };
+        let ordered = order_paths(
+            vec![
+                mk_sq(10.0, 80.0),
+                mk_sq(190.0, 79.7),
+                mk_sq(50.0, 79.9),
+                mk_sq(140.0, 79.8),
+            ],
+            100.0,
+            "roller",
+            true,
+        );
+        let xs: Vec<i32> = ordered.iter().map(|(pts, _)| pts[0][0].round() as i32).collect();
+        assert_eq!(xs, vec![10, 50, 140, 190]);
+    }
+
+    #[test]
+    fn open_paths_reverse_bidirectionally_to_reduce_travel() {
+        let p1 = (vec![[10.0, 80.0], [90.0, 80.0]], false);
+        let p2 = (vec![[10.0, 76.0], [90.0, 76.0]], false);
+        let ordered = order_paths(vec![p1, p2], 100.0, "speed", false);
+        assert_eq!(ordered[0].0, vec![[10.0, 80.0], [90.0, 80.0]]);
+        assert_eq!(ordered[1].0, vec![[90.0, 76.0], [10.0, 76.0]]);
+    }
+
+    #[test]
+    fn roller_order_snakes_between_strips_without_jumping_back() {
+        let mk_sq = |x: f64, y: f64| {
+            (
+                vec![[x, y], [x + 10.0, y], [x + 10.0, y + 10.0], [x, y + 10.0]],
+                true,
+            )
+        };
+        let ordered = order_paths(
+            vec![
+                mk_sq(10.0, 90.0),
+                mk_sq(150.0, 90.0),
+                mk_sq(10.0, 30.0),
+                mk_sq(150.0, 30.0),
+            ],
+            110.0,
+            "roller",
+            true,
+        );
+        let visits: Vec<(i32, i32)> = ordered
+            .iter()
+            .map(|(pts, _)| (pts[0][0].round() as i32, pts[0][1].round() as i32))
+            .collect();
+        assert_eq!(visits, vec![(10, 90), (150, 90), (150, 30), (10, 30)]);
+    }
+
+    #[test]
     fn closed_overcut_extends_contour_past_start() {
         let sq = vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
         let plain = apply_closed_overcut(&sq, 0.0);
         let over = apply_closed_overcut(&sq, 1.5);
         assert!(polyline_length_mm(&over) > polyline_length_mm(&plain) + 1.4);
+    }
+
+    #[test]
+    fn weld_on_cut_merges_two_overlapping_rects_into_single_path() {
+        let layer = LayerConfig {
+            id: "l1".into(),
+            name: "Kesim".into(),
+            color: "#EF4444".into(),
+            mode: "line".into(),
+            visible: true,
+            output: true,
+            passes: 1,
+            vinyl_tool_holder: 1,
+            vinyl_tool_kind: "autoblade".into(),
+            vinyl_force: 12,
+            vinyl_speed: 5,
+            ..Default::default()
+        };
+        let req = SilhouetteJobRequest {
+            model_id: "silhouette-cameo-5-alpha".into(),
+            mat_id: "12x12".into(),
+            media_width_mm: 304.8,
+            media_height_mm: 304.8,
+            default_force: 12,
+            default_speed: 5,
+            cut_order: "roller".into(),
+            interior_first: true,
+            mirror_horizontal: false,
+            weld_on_cut: true,
+            closed_overcut_mm: 0.0,
+            line_overcut_mm: 0.0,
+            track_enhancing: false,
+            regmarks: None,
+            print_cal: None,
+            shapes: vec![
+                rect_shape("r1", "l1", 10.0, 10.0, 20.0, 20.0),
+                rect_shape("r2", "l1", 20.0, 10.0, 20.0, 20.0),
+            ],
+            layers: vec![layer],
+        };
+        let res = build_silhouette_job(&req).expect("weld on cut");
+        assert_eq!(res.path_count, 1, "expected single welded path, got {}", res.path_count);
+        assert!(
+            (res.total_cut_length_mm - 100.0).abs() < 0.5,
+            "expected 30x20 perimeter 100mm, got {}",
+            res.total_cut_length_mm
+        );
     }
 
     #[test]

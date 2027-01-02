@@ -28,7 +28,7 @@ import {
   resolveAttachedCurveSubpath,
   resolveTextFlatPaths,
 } from "../utils/textOnPath";
-import type { RefOrigin9, TextMeta, TextVectorResult, VectorShape } from "../types";
+import type { CanvasShape, RefOrigin9, TextMeta, TextVectorResult, VectorShape } from "../types";
 
 const REF_GRID: Array<{ id: RefOrigin9; title: string }> = [
   { id: "tl", title: "Sol-Üst" },
@@ -230,6 +230,8 @@ export function ShapePropertiesBar({ orientation = "horizontal" }: ShapeProperti
     setPolygonSides,
     setPolygonStar,
     setActiveTool,
+    setActiveLayerId,
+    moveSelectedToLayer,
     selectShape,
     updateShape,
     updateShapeSilent,
@@ -541,6 +543,48 @@ export function ShapePropertiesBar({ orientation = "horizontal" }: ShapeProperti
 
   const locked = Boolean(selectedShape?.locked);
 
+  const renderLayerSelect = (targetShapes: CanvasShape[], isDisabled: boolean) => {
+    const uniqueIds = Array.from(new Set(targetShapes.map((sh) => sh.layerId)));
+    const commonLayerId = uniqueIds.length === 1 ? uniqueIds[0] : "";
+    const commonLayer = layers.find((l) => l.id === commonLayerId) ?? null;
+    return (
+      <label
+        className="flex items-center gap-1 h-6 px-1.5 rounded border border-border bg-panel text-[10px] shrink-0"
+        title="Seçili nesnenin katmanını değiştir"
+      >
+        <span
+          className="w-2.5 h-2.5 rounded-sm border border-black/25 shrink-0"
+          style={{ backgroundColor: commonLayer?.swatchColor ?? "transparent" }}
+        />
+        <select
+          value={commonLayerId}
+          disabled={isDisabled}
+          onChange={(e) => {
+            const nextId = e.target.value;
+            if (!nextId) return;
+            const ly = layers.find((l) => l.id === nextId);
+            moveSelectedToLayer(nextId);
+            setActiveLayerId(nextId);
+            if (ly) {
+              pushToast(
+                "info",
+                `${targetShapes.length > 1 ? `${targetShapes.length} nesne` : "Seçili nesne"} "${ly.name}" katmanına taşındı.`,
+              );
+            }
+          }}
+          className="h-5 bg-transparent text-[10px] font-medium text-text focus:outline-none disabled:opacity-40 max-w-[130px] cursor-pointer"
+        >
+          {!commonLayerId && <option value="">Karışık Katman</option>}
+          {layers.map((ly) => (
+            <option key={ly.id} value={ly.id}>
+              {ly.name}{ly.isToolLayer ? " (Kılavuz)" : ""}
+            </option>
+          ))}
+        </select>
+      </label>
+    );
+  };
+
   // Çoklu seçim
   if (multiBounds && selectedShapeIds.length > 1) {
     const unlockedMulti = multiSelected.filter((sh) => !sh.locked);
@@ -572,6 +616,7 @@ export function ShapePropertiesBar({ orientation = "horizontal" }: ShapeProperti
         <span className="px-1.5 py-0.5 rounded bg-accent/15 text-accent text-[10px] font-semibold flex items-center gap-1 shrink-0">
           Seçim ({selectedShapeIds.length}) {allLocked && <Lock className="w-2.5 h-2.5 text-amber-500" />}
         </span>
+        {renderLayerSelect(multiSelected, allLocked)}
         <div
           className="grid grid-cols-3 gap-[2px] p-0.5 rounded bg-bg border border-border shrink-0"
           title="9-Noktalı Referans (X/Y konumu ve boyutlandırma çapası)"
@@ -822,6 +867,7 @@ export function ShapePropertiesBar({ orientation = "horizontal" }: ShapeProperti
         <span className="px-1.5 py-0.5 rounded bg-accent/15 text-accent text-[10px] font-semibold flex items-center gap-1 shrink-0">
           Dikdörtgen {locked && <Lock className="w-2.5 h-2.5 text-amber-500" />}
         </span>
+        {renderLayerSelect([selectedShape], locked)}
         <MiniNum label="X" value={roundMm(selectedShape.x)} disabled={locked} onChange={(v) => updateShape(selectedShape.id, { x: v })} />
         <MiniNum label="Y" value={roundMm(selectedShape.y)} disabled={locked} onChange={(v) => updateShape(selectedShape.id, { y: v })} />
         <MiniNum
@@ -926,6 +972,7 @@ export function ShapePropertiesBar({ orientation = "horizontal" }: ShapeProperti
           {Math.abs(selectedShape.width - selectedShape.height) < 0.05 ? "Daire" : "Elips"}{" "}
           {locked && <Lock className="w-2.5 h-2.5 text-amber-500" />}
         </span>
+        {renderLayerSelect([selectedShape], locked)}
         <MiniNum
           label="Merkez X"
           value={roundMm(cx)}
@@ -1034,6 +1081,7 @@ export function ShapePropertiesBar({ orientation = "horizontal" }: ShapeProperti
         <span className="px-1.5 py-0.5 rounded bg-accent/15 text-accent text-[10px] font-semibold flex items-center gap-1 shrink-0">
           Çizgi {locked && <Lock className="w-2.5 h-2.5 text-amber-500" />}
         </span>
+        {renderLayerSelect([selectedShape], locked)}
         <MiniNum label="X1" value={roundMm(selectedShape.x1)} disabled={locked} onChange={(v) => updateShape(selectedShape.id, { x1: v })} />
         <MiniNum label="Y1" value={roundMm(selectedShape.y1)} disabled={locked} onChange={(v) => updateShape(selectedShape.id, { y1: v })} />
         <MiniNum label="X2" value={roundMm(selectedShape.x2)} disabled={locked} onChange={(v) => updateShape(selectedShape.id, { x2: v })} />
@@ -1096,6 +1144,7 @@ export function ShapePropertiesBar({ orientation = "horizontal" }: ShapeProperti
         <span className="px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-400 text-[10px] font-semibold flex items-center gap-1 shrink-0">
           <Type className="w-3 h-3" /> Metin {locked && <Lock className="w-2.5 h-2.5 text-amber-500" />}
         </span>
+        {renderLayerSelect([selectedTextShape], locked)}
 
         <input
           type="text"
@@ -1431,6 +1480,7 @@ export function ShapePropertiesBar({ orientation = "horizontal" }: ShapeProperti
       <span className="px-1.5 py-0.5 rounded bg-accent/15 text-accent text-[10px] font-semibold flex items-center gap-1 shrink-0">
         {isImg ? "Görsel" : "Vektör"} {locked && <Lock className="w-2.5 h-2.5 text-amber-500" />}
       </span>
+      {renderLayerSelect([selectedShape], locked)}
       <MiniNum label="X" value={roundMm(selectedShape.x)} disabled={locked} onChange={(v) => updateShape(selectedShape.id, { x: v })} />
       <MiniNum label="Y" value={roundMm(selectedShape.y)} disabled={locked} onChange={(v) => updateShape(selectedShape.id, { y: v })} />
       <MiniNum

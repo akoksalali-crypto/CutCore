@@ -29,6 +29,20 @@ function formatSec(sec: number): string {
   return `${m} dk ${s} sn`;
 }
 
+function normalizePreviewStrokeColor(hex: string): string {
+  const candidate = (hex || "#a855f7").trim();
+  const m = /^#?([0-9a-fA-F]{6})$/.exec(candidate);
+  if (m) {
+    const n = parseInt(m[1], 16);
+    const r = ((n >> 16) & 255) / 255;
+    const g = ((n >> 8) & 255) / 255;
+    const b = (n & 255) / 255;
+    const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if (lum > 0.72) return "#111827";
+  }
+  return candidate.startsWith("#") ? candidate : `#${candidate}`;
+}
+
 export function SilhouettePreviewCanvas({
   dryRun,
   liveProgress,
@@ -142,7 +156,7 @@ export function SilhouettePreviewCanvas({
       if (!seg.isTravel && !legendMap.has(seg.layerId)) {
         legendMap.set(seg.layerId, {
           name: seg.layerName,
-          color: seg.color || "#a855f7",
+          color: normalizePreviewStrokeColor(seg.color || "#a855f7"),
           holder: seg.toolHolder,
         });
       }
@@ -316,7 +330,7 @@ export function SilhouettePreviewCanvas({
     for (let i = 0; i < segs.length; i++) {
       const sg = segs[i];
       if (sg.isTravel) continue;
-      const col = sg.color || "#a855f7";
+      const col = normalizePreviewStrokeColor(sg.color || "#a855f7");
       if (col !== lastColor) {
         if (lastColor) ctx.stroke();
         ctx.beginPath();
@@ -358,7 +372,7 @@ export function SilhouettePreviewCanvas({
       for (let i = 0; i <= activeIndex && i < segs.length; i++) {
         const sg = segs[i];
         if (sg.isTravel) continue;
-        const col = sg.color || "#a855f7";
+        const col = normalizePreviewStrokeColor(sg.color || "#a855f7");
         if (col !== cutColor) {
           if (cutColor) ctx.stroke();
           ctx.beginPath();
